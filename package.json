@@ -1,0 +1,14 @@
+{
+  "name": "kondatecho",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "ChatGPTが作った献立・レシピ・買い物リストを献立表として保存するローカルアプリ",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test tests/"
+  },
+  "engines": {
+    "node": ">=22.5"
+  }
+}

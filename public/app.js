@@ -1,0 +1,937 @@
+// こんだて帖 — フロントエンド（依存なし・Vanilla JS）
+
+const app = document.getElementById('app');
+const dialog = document.getElementById('recipeDialog');
+const toastEl = document.getElementById('toast');
+
+const MEAL_SHORT = { breakfast: '朝', lunch: '昼', dinner: '夕', other: '他' };
+const MEAL_FULL = { breakfast: '朝食', lunch: '昼食', dinner: '夕食', other: 'その他' };
+
+let config = { aiEnabled: false, model: '', categories: [] };
+let routeSeq = 0;
+
+// ---------- DOM ヘルパー ----------
+
+function appendChildren(node, children) {
+  for (const child of children) {
+    if (child == null || child === false || child === true) continue;
+    if (Array.isArray(child)) appendChildren(node, child);
+    else if (child instanceof Node) node.appendChild(child);
+    else node.appendChild(document.createTextNode(String(child)));
+  }
+}
+
+/** h('div', { class: 'x', onClick: fn }, child1, child2, ...) でDOMを組み立てる */
+function h(tag, props, ...children) {
+  const node = document.createElement(tag);
+  if (props) {
+    for (const [key, value] of Object.entries(props)) {
+      if (value == null || value === false) continue;
+      if (key === 'class') {
+        node.className = value;
+      } else if (key === 'dataset') {
+        Object.assign(node.dataset, value);
+      } else if (key === 'style' && typeof value === 'object') {
+        Object.assign(node.style, value);
+      } else if (key.startsWith('on') && typeof value === 'function') {
+        node.addEventListener(key.slice(2).toLowerCase(), value);
+      } else if (key in node) {
+        try {
+          node[key] = value;
+        } catch {
+          node.setAttribute(key, value === true ? '' : value);
+        }
+      } else {
+        node.setAttribute(key, value === true ? '' : value);
+      }
+    }
+  }
+  appendChildren(node, children);
+  return node;
+}
+
+// ---------- 表示用ヘルパー ----------
+
+function todayISO() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function fmtShort(dateStr) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr || '');
+  return m ? `${Number(m[2])}/${Number(m[3])}` : '';
+}
+
+function createdAtLabel(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')} 保存`;
+}
+
+function mealChipClass(type) {
+  return type === 'breakfast' || type === 'lunch' || type === 'dinner' ? type : 'other';
+}
+
+function servingsLabel(value) {
+  const s = String(value ?? '').trim();
+  if (!s) return '';
+  return /^\d+(\.\d+)?$/.test(s) ? `${s}人分` : s;
+}
+
+function periodRange(start, end) {
+  if (!start) return '日付未定';
+  if (!end || end === start) return fmtShort(start);
+  return `${fmtShort(start)} 〜 ${fmtShort(end)}`;
+}
+
+function shopRemainText(remaining, total) {
+  if (remaining === 0) return `ぜんぶチェック済み（${total}品）`;
+  return `残り ${remaining} 品 / 全 ${total} 品`;
+}
+
+function progressPercent(checked, total) {
+  return total > 0 ? Math.round((checked / total) * 100) : 0;
+}
+
+function chatgptUrl(prompt) {
+  return `https://chatgpt.com/?q=${encodeURIComponent(prompt)}`;
+}
+
+// ---------- API・トースト ----------
+
+async function api(path, { method = 'GET', body } = {}) {
+  const init = { method };
+  if (body !== undefined) {
+    init.headers = { 'Content-Type': 'application/json' };
+    init.body = JSON.stringify(body);
+  }
+  let res;
+  try {
+    res = await fetch(path, init);
+  } catch {
+    throw new Error('サーバーに接続できませんでした。アプリが起動しているか確認してください。');
+  }
+  if (res.status === 204) return null;
+  let data = {};
+  try {
+    data = await res.json();
+  } catch {
+    data = {};
+  }
+  if (!res.ok) {
+    const err = new Error(data.error || `通信に失敗しました（${res.status}）`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+let toastTimer = null;
+function toast(message) {
+  toastEl.textContent = message;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2800);
+}
+
+function showLoading() {
+  app.replaceChildren(h('p', { class: 'loading' }, '読み込み中…'));
+}
+
+function renderError(message) {
+  app.replaceChildren(
+    h('div', { class: 'empty-card error-card' },
+      h('h2', { class: 'empty-title' }, '読み込めませんでした'),
+      h('p', { class: 'empty-lead' }, message),
+      h('a', { class: 'btn btn-primary', href: '#/' }, '献立一覧へ戻る')),
+  );
+}
+
+function setBtnBusy(btn, busy, busyLabel, idleLabel) {
+  btn.disabled = busy;
+  if (busy) btn.replaceChildren(h('span', { class: 'spinner', 'aria-hidden': 'true' }), document.createTextNode(busyLabel));
+  else btn.textContent = idleLabel;
+}
+
+function setStatus(el, kind, message, spinning = false) {
+  if (!el) return;
+  el.className = kind ? `form-status ${kind}` : 'form-status';
+  const nodes = spinning ? [h('span', { class: 'spinner', 'aria-hidden': 'true' })] : [];
+  if (message) nodes.push(document.createTextNode(message));
+  el.replaceChildren(...nodes);
+}
+
+function fallbackCopy(text) {
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  document.body.appendChild(area);
+  area.select();
+  try {
+    document.execCommand('copy');
+  } finally {
+    area.remove();
+  }
+}
+
+// ---------- ルーティング ----------
+
+async function route() {
+  const seq = ++routeSeq;
+  window.scrollTo(0, 0);
+  const hash = location.hash.replace(/^#/, '');
+  const path = hash || '/';
+  if (path === '/' || path === '') {
+    await renderHome(seq);
+    return;
+  }
+  if (path === '/new') {
+    await renderNew(seq);
+    return;
+  }
+  const match = /^\/menu\/(\d+)$/.exec(path);
+  if (match) {
+    await renderDetail(seq, Number(match[1]));
+    return;
+  }
+  if (seq === routeSeq) renderError('ページが見つかりませんでした。');
+}
+
+// ---------- ホーム（保存した献立の一覧） ----------
+
+async function renderHome(seq) {
+  showLoading();
+  let data;
+  try {
+    data = await api('/api/menus');
+  } catch (err) {
+    if (seq === routeSeq) renderError(err.message);
+    return;
+  }
+  if (seq !== routeSeq) return;
+  const menus = data.menus || [];
+
+  const hero = h('section', { class: 'hero' },
+    h('p', { class: 'hero-kicker' }, 'MEAL PLANNER'),
+    h('h1', { class: 'hero-title' }, '今日のごはんを、ひと帖に。'),
+    h('p', { class: 'hero-lead' }, 'ChatGPTに献立・レシピ・買い物リストを作ってもらい、献立表として保存できるアプリです。レシピを見ながら料理して、買い物リストでチェックするまでを1か所にまとめます。'),
+    h('div', { class: 'hero-actions' },
+      h('a', { class: 'btn btn-primary', href: '#/new' }, '＋ 新しい献立をつくる'),
+      menus.length > 0 ? h('span', { class: 'hero-hint' }, '保存した献立は下の一覧から開けます') : null));
+
+  let listSection;
+  if (menus.length === 0) {
+    listSection = h('section', { class: 'empty-card' },
+      h('h2', { class: 'empty-title' }, 'まだ献立表がありません'),
+      h('p', { class: 'empty-lead' }, '3ステップで、ChatGPTの献立を保存できます。'),
+      h('ol', { class: 'empty-steps' },
+        h('li', {},
+          h('span', { class: 'step-badge', 'aria-hidden': 'true' }, '1'),
+          h('div', {}, h('strong', {}, '条件をきめる'), h('span', {}, '開始日・作る食事・日数・人数・希望を入力'))),
+        h('li', {},
+          h('span', { class: 'step-badge', 'aria-hidden': 'true' }, '2'),
+          h('div', {}, h('strong', {}, 'ChatGPTに送る'), h('span', {}, '「ChatGPTで開く」を押してプロンプトを送信'))),
+        h('li', {},
+          h('span', { class: 'step-badge', 'aria-hidden': 'true' }, '3'),
+          h('div', {}, h('strong', {}, '返答を保存する'), h('span', {}, '返答を貼り付けて取り込み、献立表として保存')))),
+      h('a', { class: 'btn btn-primary', href: '#/new' }, '＋ 新しい献立をつくる'));
+  } else {
+    listSection = h('section', {},
+      h('div', { class: 'section-head' },
+        h('h2', { class: 'section-title' }, '保存した献立'),
+        h('span', { class: 'section-count' }, `${menus.length} 帖`)),
+      h('div', { class: 'menu-grid' }, menus.map((menu) => menuCard(menu))));
+  }
+
+  app.replaceChildren(hero, listSection);
+}
+
+function menuCard(menu) {
+  const href = `#/menu/${menu.id}`;
+  const remaining = menu.itemCount - menu.checkedCount;
+  let shopStat = '買い物リストなし';
+  if (menu.itemCount > 0) shopStat = remaining === 0 ? '買い物リスト完了' : `買い物 残り ${remaining}品`;
+  return h('article', { class: 'menu-card' },
+    h('span', { class: 'card-period' }, periodRange(menu.startDate, menu.endDate)),
+    h('h3', { class: 'menu-card-title' }, h('a', { href }, menu.title)),
+    h('div', { class: 'menu-card-stats' },
+      h('span', {}, `${menu.dayCount}日分`),
+      h('span', {}, `料理 ${menu.mealCount}品`),
+      h('span', {}, shopStat)),
+    h('div', { class: 'menu-card-foot' },
+      h('span', { class: 'menu-card-date' }, createdAtLabel(menu.createdAt)),
+      h('div', { class: 'menu-card-actions' },
+        h('button', { class: 'card-delete', type: 'button', 'aria-label': `「${menu.title}」を削除`, onClick: () => handleDelete(menu) }, '削除'),
+        h('a', { class: 'card-open', href, 'aria-label': `「${menu.title}」を開く` }, '開く →'))));
+}
+
+async function handleDelete(menu) {
+  const ok = window.confirm(`「${menu.title}」を削除しますか？\n買い物リストのチェック内容も一緒に削除されます。`);
+  if (!ok) return;
+  try {
+    await api(`/api/menus/${menu.id}`, { method: 'DELETE' });
+    toast('献立を削除しました');
+    if (location.hash.startsWith('#/menu/')) {
+      location.hash = '#/';
+    } else {
+      route();
+    }
+  } catch (err) {
+    toast(`削除できませんでした: ${err.message}`);
+  }
+}
+
+// ---------- 新しい献立 ----------
+
+const newForm = {
+  startDate: todayISO(),
+  meals: ['breakfast', 'lunch', 'dinner'],
+  days: '7',
+  servings: '2',
+  notes: '',
+};
+let promptText = '';
+let promptTimer = null;
+let previewState = null;
+let importBusy = false;
+let saveBusy = false;
+let promptSeq = 0;
+
+function formPayload() {
+  return {
+    startDate: newForm.startDate || undefined,
+    meals: newForm.meals,
+    days: newForm.days === '' ? 7 : Number(newForm.days),
+    servings: newForm.servings === '' ? 2 : Number(newForm.servings),
+    notes: newForm.notes,
+  };
+}
+
+function refreshPrompt() {
+  clearTimeout(promptTimer);
+  promptTimer = setTimeout(loadPrompt, 200);
+}
+
+async function loadPrompt() {
+  const seq = ++promptSeq;
+  let text;
+  let ok = true;
+  try {
+    const res = await api('/api/prompt', { method: 'POST', body: formPayload() });
+    text = res.prompt;
+  } catch (err) {
+    text = `プロンプトの準備に失敗しました: ${err.message}`;
+    ok = false;
+  }
+  if (seq !== promptSeq) return; // 入力が続いているときは最新の結果だけ反映する
+  promptText = ok ? text : '';
+  const box = document.getElementById('promptBox');
+  if (box) box.textContent = text;
+  const openBtn = document.getElementById('openChatGPT');
+  if (openBtn) openBtn.href = promptText ? chatgptUrl(promptText) : '#';
+}
+
+async function renderNew(seq) {
+  if (seq !== routeSeq) return;
+  const promptBox = h('pre', { class: 'prompt-box', id: 'promptBox', 'aria-live': 'polite' }, promptText || 'プロンプトを準備中…');
+
+  const openBtn = h('a', {
+    class: 'btn btn-primary btn-sm',
+    id: 'openChatGPT',
+    href: promptText ? chatgptUrl(promptText) : '#',
+    target: '_blank',
+    rel: 'noopener noreferrer',
+    onClick: (event) => {
+      if (!promptText) {
+        event.preventDefault();
+        toast('プロンプトを準備中です');
+      }
+    },
+  }, 'ChatGPTで開く ↗');
+
+  const copyBtn = h('button', {
+    class: 'btn btn-ghost btn-sm',
+    type: 'button',
+    onClick: async () => {
+      if (!promptText) {
+        toast('プロンプトを準備中です');
+        return;
+      }
+      try {
+        if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(promptText);
+        else fallbackCopy(promptText);
+        toast('プロンプトをコピーしました');
+      } catch {
+        fallbackCopy(promptText);
+        toast('プロンプトをコピーしました');
+      }
+    },
+  }, 'コピー');
+
+  const formPanel = h('section', { class: 'panel', 'aria-label': '条件とプロンプト' },
+    h('h2', { class: 'panel-title' }, h('span', { class: 'step-badge', 'aria-hidden': 'true' }, '1'), '条件をきめる'),
+    h('div', { class: 'field' },
+      h('label', { for: 'startDate' }, '開始日'),
+      h('input', {
+        type: 'date',
+        id: 'startDate',
+        value: newForm.startDate,
+        onInput: (event) => {
+          newForm.startDate = event.target.value;
+          refreshPrompt();
+        },
+      })),
+    h('div', { class: 'field' },
+      h('span', { class: 'field-label', id: 'mealsLabel' }, '作る食事'),
+      h('div', { class: 'meals-select', role: 'group', 'aria-labelledby': 'mealsLabel' },
+        [['breakfast', '朝食'], ['lunch', '昼食'], ['dinner', '夕食']].map(([type, label]) =>
+          h('label', { class: 'meal-option' },
+            h('input', {
+              type: 'checkbox',
+              checked: newForm.meals.includes(type),
+              onChange: (event) => {
+                const next = new Set(newForm.meals);
+                if (event.target.checked) next.add(type);
+                else next.delete(type);
+                if (next.size === 0) {
+                  // 最後の1つは外せないようにする
+                  event.target.checked = true;
+                  toast('作る食事を1つ以上選んでください');
+                  return;
+                }
+                newForm.meals = ['breakfast', 'lunch', 'dinner'].filter((t) => next.has(t));
+                refreshPrompt();
+              },
+            }),
+            h('span', {}, label))))),
+    h('div', { class: 'field-row' },
+      h('div', { class: 'field' },
+        h('label', { for: 'days' }, '何日分'),
+        h('div', { class: 'input-suffix' },
+          h('input', {
+            type: 'number', id: 'days', min: 1, max: 14, inputmode: 'numeric', value: newForm.days,
+            onInput: (event) => {
+              newForm.days = event.target.value;
+              refreshPrompt();
+            },
+          }),
+          h('span', {}, '日分'))),
+      h('div', { class: 'field' },
+        h('label', { for: 'servings' }, '何人分'),
+        h('div', { class: 'input-suffix' },
+          h('input', {
+            type: 'number', id: 'servings', min: 1, max: 10, inputmode: 'numeric', value: newForm.servings,
+            onInput: (event) => {
+              newForm.servings = event.target.value;
+              refreshPrompt();
+            },
+          }),
+          h('span', {}, '人分')))),
+    h('div', { class: 'field' },
+      h('label', { for: 'notes' }, 'こだわり・希望（任意）'),
+      h('textarea', {
+        id: 'notes', rows: 3, maxlength: 600,
+        placeholder: '例: 節約重視、和食中心、平日は30分以内、魚を2回入れたい',
+        onInput: (event) => {
+          newForm.notes = event.target.value;
+          refreshPrompt();
+        },
+      }, newForm.notes)),
+    h('div', { class: 'substep-head' },
+      h('h3', { class: 'substep-title' }, h('span', { class: 'step-badge', 'aria-hidden': 'true' }, '2'), 'ChatGPTにプロンプトを送る'),
+      h('div', { class: 'substep-actions' }, openBtn, copyBtn)),
+    promptBox,
+    h('p', { class: 'hint' },
+      '「ChatGPTで開く」を押すと、プロンプトが入力済みの状態でChatGPTが開きます。そのまま送信して、返答が届いたら取り込み欄に貼り付けてください。うまく開かないときは「コピー」して手動で貼り付けてください。'));
+
+  const pasteArea = h('textarea', {
+    class: 'paste-area',
+    id: 'pasteArea',
+    rows: 8,
+    spellcheck: false,
+    placeholder: 'ChatGPTの返答をそのまま貼り付けてください（```json のコードブロックごとでOK）',
+    'aria-label': 'ChatGPTの返答',
+  });
+  const statusEl = h('div', { class: 'form-status', id: 'importStatus', role: 'status', 'aria-live': 'polite' });
+  const parseBtn = h('button', {
+    class: 'btn btn-primary',
+    type: 'button',
+    onClick: () => handleParse({ btn: parseBtn, statusEl, pasteArea }),
+  }, '取り込む');
+  const apiBtn = h('button', {
+    class: 'btn btn-ghost',
+    id: 'apiBtn',
+    type: 'button',
+    disabled: !config.aiEnabled,
+    onClick: () => handleGenerate({ btn: apiBtn, statusEl }),
+  }, 'OpenAI APIで直接生成');
+
+  const importPanel = h('section', { class: 'panel', 'aria-label': 'ChatGPTの返答の取り込み' },
+    h('h2', { class: 'panel-title' }, h('span', { class: 'step-badge', 'aria-hidden': 'true' }, '3'), 'ChatGPTの返答を取り込む'),
+    h('div', { class: 'field' },
+      h('label', { for: 'pasteArea' }, 'ChatGPTの返答'),
+      pasteArea),
+    h('div', { class: 'actions' },
+      parseBtn,
+      h('span', { class: 'hint-inline' }, '返答のJSONを読み取って献立表にします')),
+    statusEl,
+    h('div', { class: 'divider' }, 'または'),
+    h('div', { class: 'api-block' },
+      apiBtn,
+      h('p', { class: 'hint' },
+        config.aiEnabled
+          ? `このサーバーに設定した OPENAI_API_KEY で直接生成します（モデル: ${config.model}）。`
+          : 'OpenAI APIで直接生成するには、サーバー起動前に環境変数 OPENAI_API_KEY を設定してください。設定しなくても、ChatGPTの返答を貼り付ける方法で使えます。')));
+
+  const previewArea = h('div', { id: 'previewArea', class: 'preview-area' });
+
+  app.replaceChildren(
+    h('section', { class: 'page-head' },
+      h('p', { class: 'page-kicker' }, 'NEW MENU'),
+      h('h1', { class: 'page-title' }, '新しい献立をつくる'),
+      h('p', { class: 'page-lead' }, '条件からプロンプトを作るので、ChatGPTに送って返ってきたJSONを貼り付けるだけ。取り込んだ内容を確認して献立表として保存します。')),
+    h('div', { class: 'new-grid' }, formPanel, importPanel),
+    previewArea);
+
+  renderPreview(previewArea);
+  refreshPrompt();
+}
+
+async function handleParse({ btn, statusEl, pasteArea }) {
+  if (importBusy) return;
+  const text = pasteArea.value.trim();
+  if (!text) {
+    setStatus(statusEl, 'error', 'ChatGPTの返答を貼り付けてください。');
+    pasteArea.focus();
+    return;
+  }
+  importBusy = true;
+  setBtnBusy(btn, true, '読み取り中…', '取り込む');
+  setStatus(statusEl, 'info', '返答を読み取っています…', true);
+  try {
+    const res = await api('/api/parse', { method: 'POST', body: { text } });
+    previewState = {
+      plan: res.plan,
+      warnings: res.warnings || [],
+      source: 'chatgpt',
+      shoppingCount: res.shoppingCount,
+    };
+    const mealCount = res.plan.days.reduce((n, day) => n + day.meals.length, 0);
+    setStatus(statusEl, 'ok', `読み取りました：${res.plan.days.length}日分・${mealCount}品。プレビューを確認して保存してください。`);
+    renderPreview(document.getElementById('previewArea'), { scroll: true });
+  } catch (err) {
+    setStatus(statusEl, 'error', err.message);
+  } finally {
+    importBusy = false;
+    setBtnBusy(btn, false, '', '取り込む');
+  }
+}
+
+async function handleGenerate({ btn, statusEl }) {
+  if (importBusy) return;
+  importBusy = true;
+  setBtnBusy(btn, true, '生成中…', 'OpenAI APIで直接生成');
+  setStatus(statusEl, 'info', 'OpenAI APIに献立を依頼しています。少しお待ちください…', true);
+  try {
+    const res = await api('/api/generate', { method: 'POST', body: formPayload() });
+    previewState = {
+      plan: res.plan,
+      warnings: res.warnings || [],
+      source: 'api',
+      shoppingCount: res.shoppingCount,
+    };
+    const mealCount = res.plan.days.reduce((n, day) => n + day.meals.length, 0);
+    setStatus(statusEl, 'ok', `生成しました：${res.plan.days.length}日分・${mealCount}品。プレビューを確認して保存してください。`);
+    renderPreview(document.getElementById('previewArea'), { scroll: true });
+  } catch (err) {
+    setStatus(statusEl, 'error', err.message);
+  } finally {
+    importBusy = false;
+    setBtnBusy(btn, false, '', 'OpenAI APIで直接生成');
+  }
+}
+
+function renderPreview(previewArea, { scroll = false } = {}) {
+  if (!previewArea) return;
+  if (!previewState) {
+    previewArea.replaceChildren();
+    return;
+  }
+  const { plan, warnings = [], shoppingCount } = previewState;
+  const days = plan.days || [];
+  const mealCount = days.reduce((n, day) => n + day.meals.length, 0);
+  const dated = days.map((day) => day.date).filter(Boolean);
+  const start = plan.startDate || dated[0] || '';
+  const end = dated.length > 0 ? dated[dated.length - 1] : '';
+
+  const chips = [];
+  if (start) chips.push(h('span', { class: 'chip' }, periodRange(start, end)));
+  chips.push(h('span', { class: 'chip neutral' }, `${days.length}日分`));
+  chips.push(h('span', { class: 'chip neutral' }, `料理 ${mealCount}品`));
+  if (typeof shoppingCount === 'number') chips.push(h('span', { class: 'chip neutral' }, `買い物リスト ${shoppingCount}品`));
+
+  const saveBtn = h('button', {
+    class: 'btn btn-primary',
+    type: 'button',
+    onClick: () => savePreview(saveBtn, previewArea),
+  }, 'この献立を保存する');
+
+  const panel = h('section', { class: 'panel preview', 'aria-label': '保存前のプレビュー' },
+    h('div', { class: 'preview-head' },
+      h('h2', { class: 'preview-title' }, h('span', { class: 'step-badge', 'aria-hidden': 'true' }, '✓'), '保存前のプレビュー'),
+      h('span', { class: 'badge' }, 'まだ保存されていません')),
+    h('div', { class: 'field preview-title-field' },
+      h('label', { for: 'previewTitle' }, '献立のタイトル'),
+      h('input', {
+        class: 'preview-title-input', id: 'previewTitle', type: 'text', maxlength: 120, value: plan.title || '献立',
+        onInput: (event) => {
+          if (previewState) previewState.plan.title = event.target.value;
+        },
+      })),
+    h('div', { class: 'preview-meta' }, chips),
+    warnings.length > 0
+      ? h('div', { class: 'warnings' }, h('strong', {}, '取り込むときに気になった点'), h('ul', {}, warnings.map((w) => h('li', {}, w))))
+      : null,
+    h('div', { class: 'preview-days' }, days.map((day, di) => h('div', { class: 'preview-day' },
+      h('div', { class: 'preview-day-label' },
+        day.date ? `${fmtShort(day.date)}${day.dayLabel ? ` (${day.dayLabel})` : ''}` : day.dayLabel || `${di + 1}日目`),
+      h('div', { class: 'preview-day-meals' },
+        day.meals.length > 0
+          ? day.meals.map((meal) => h('span', { class: 'pv-meal' },
+            h('span', { class: 'pv-meal-type' }, MEAL_SHORT[meal.type] || '他'),
+            meal.name))
+          : h('span', { class: 'muted-text' }, '料理なし'))))),
+    h('div', { class: 'actions' },
+      saveBtn,
+      h('button', {
+        class: 'btn btn-ghost',
+        type: 'button',
+        onClick: () => {
+          previewState = null;
+          renderPreview(previewArea);
+          setStatus(document.getElementById('importStatus'), '', '');
+        },
+      }, 'プレビューを破棄')),
+    h('p', { class: 'hint' }, '保存すると献立一覧に追加され、レシピ表示と買い物リストのチェックができるようになります。'));
+
+  previewArea.replaceChildren(panel);
+  if (scroll) panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+async function savePreview(btn, previewArea) {
+  if (saveBusy || !previewState) return;
+  const title = String(previewState.plan.title ?? '').trim();
+  if (!title) {
+    toast('献立のタイトルを入力してください');
+    document.getElementById('previewTitle')?.focus();
+    return;
+  }
+  saveBusy = true;
+  setBtnBusy(btn, true, '保存中…', 'この献立を保存する');
+  try {
+    const res = await api('/api/menus', {
+      method: 'POST',
+      body: { plan: previewState.plan, source: previewState.source },
+    });
+    previewState = null;
+    toast('献立表を保存しました');
+    location.hash = `#/menu/${res.menu.id}`;
+  } catch (err) {
+    toast(`保存できませんでした: ${err.message}`);
+    setBtnBusy(btn, false, '', 'この献立を保存する');
+    renderPreview(previewArea);
+  } finally {
+    saveBusy = false;
+  }
+}
+
+// ---------- 献立の詳細 ----------
+
+let detailTab = 'meals';
+let currentMenu = null;
+
+async function renderDetail(seq, id) {
+  detailTab = 'meals';
+  currentMenu = null;
+  showLoading();
+  let data;
+  try {
+    data = await api(`/api/menus/${id}`);
+  } catch (err) {
+    if (seq !== routeSeq) return;
+    renderError(err.status === 404 ? '献立が見つかりませんでした。削除された可能性があります。' : err.message);
+    return;
+  }
+  if (seq !== routeSeq) return;
+  currentMenu = data.menu;
+  renderDetailView();
+}
+
+function switchTab(key) {
+  detailTab = key;
+  renderDetailView();
+  const selected = app.querySelector('.tab[aria-selected="true"]');
+  if (selected) selected.focus();
+}
+
+function renderDetailView() {
+  const menu = currentMenu;
+  if (!menu) return;
+  const remaining = menu.shoppingItems.filter((item) => !item.checked).length;
+  const dated = menu.days.map((day) => day.date).filter(Boolean);
+  const start = dated[0] || '';
+  const end = dated.length > 0 ? dated[dated.length - 1] : '';
+  const mealCount = menu.days.reduce((n, day) => n + day.meals.length, 0);
+
+  const meta = [];
+  if (start) meta.push(h('span', { class: 'chip' }, periodRange(start, end)));
+  meta.push(h('span', { class: 'chip neutral' }, `${menu.days.length}日分`));
+  meta.push(h('span', { class: 'chip neutral' }, `料理 ${mealCount}品`));
+  meta.push(h('span', { class: 'chip neutral' }, menu.source === 'api' ? 'OpenAI APIで生成' : 'ChatGPTから取り込み'));
+  meta.push(h('span', { class: 'menu-card-date' }, createdAtLabel(menu.createdAt)));
+
+  const header = h('section', {},
+    h('a', { class: 'back-link', href: '#/' }, '← 献立一覧へ'),
+    h('div', { class: 'detail-head' },
+      h('div', { class: 'detail-head-main' },
+        h('h1', { class: 'detail-title' }, menu.title),
+        h('div', { class: 'detail-meta' }, meta)),
+      h('div', { class: 'detail-head-actions' },
+        h('button', { class: 'btn btn-danger-ghost btn-sm', type: 'button', onClick: () => handleDelete(menu) }, 'この献立を削除'))));
+
+  const tabMeals = h('button', {
+    class: 'tab', type: 'button', role: 'tab', id: 'tabMeals', 'aria-controls': 'detailBody',
+    'aria-selected': detailTab === 'meals' ? 'true' : 'false',
+    onClick: () => switchTab('meals'),
+  }, '献立表');
+  const tabShop = h('button', {
+    class: 'tab', type: 'button', role: 'tab', id: 'tabShop', 'aria-controls': 'detailBody',
+    'aria-selected': detailTab === 'shop' ? 'true' : 'false',
+    onClick: () => switchTab('shop'),
+  }, '買い物リスト', h('span', {
+    class: 'tab-count', id: 'tabShopCount', hidden: remaining === 0, 'aria-label': `残り${remaining}品`,
+  }, `残り${remaining}`));
+
+  const tabs = h('div', { class: 'tabs', role: 'tablist', 'aria-label': '表示の切り替え' }, tabMeals, tabShop);
+  const body = h('div', {
+    id: 'detailBody', role: 'tabpanel', 'aria-labelledby': detailTab === 'meals' ? 'tabMeals' : 'tabShop',
+  }, detailTab === 'meals' ? renderMealsTab(menu) : renderShopTab(menu));
+
+  app.replaceChildren(header, tabs, body);
+}
+
+function renderMealsTab(menu) {
+  if (menu.days.length === 0) {
+    return h('div', { class: 'empty-card' }, h('p', { class: 'empty-lead' }, '献立の日付が登録されていません。'));
+  }
+  const presentTypes = new Set();
+  for (const day of menu.days) {
+    for (const meal of day.meals) presentTypes.add(meal.type);
+  }
+  // 選んで作る食事だけを表示する（例: 昼食だけの献立なら昼の行だけ）
+  let slotTypes = ['breakfast', 'lunch', 'dinner'].filter((type) => presentTypes.has(type));
+  if (slotTypes.length === 0) slotTypes = ['breakfast', 'lunch', 'dinner'];
+
+  const grid = h('div', { class: 'days-grid' }, menu.days.map((day, di) => {
+    const used = new Set();
+    const rows = [];
+    for (const type of slotTypes) {
+      const meal = day.meals.find((m) => m.type === type && !used.has(m));
+      if (meal) {
+        used.add(meal);
+        rows.push(mealRow(meal, day));
+      } else {
+        rows.push(emptyMealRow(type));
+      }
+    }
+    for (const meal of day.meals) {
+      if (!used.has(meal)) rows.push(mealRow(meal, day));
+    }
+    return h('article', { class: 'day-card' },
+      h('header', { class: 'day-head' },
+        h('div', { class: 'day-date' },
+          day.date ? fmtShort(day.date) : `${di + 1}日目`,
+          day.date && day.dayLabel ? h('small', {}, `(${day.dayLabel})`) : null),
+        h('span', { class: 'day-index' }, `DAY ${String(di + 1).padStart(2, '0')}`)),
+      h('ul', { class: 'meal-list' }, rows));
+  }));
+  return grid;
+}
+
+function mealRow(meal, day) {
+  const label = MEAL_FULL[meal.type] || 'その他';
+  return h('li', { class: 'meal-row' },
+    h('button', {
+      class: 'meal-btn',
+      type: 'button',
+      'aria-label': `${label}：${meal.name}。レシピを見る`,
+      onClick: () => openRecipe(meal, day),
+    },
+    h('span', { class: `meal-chip ${mealChipClass(meal.type)}`, 'aria-hidden': 'true' }, MEAL_SHORT[meal.type] || '他'),
+    h('span', { class: 'meal-name' }, meal.name),
+    h('span', { class: 'meal-arrow', 'aria-hidden': 'true' }, '›')));
+}
+
+function emptyMealRow(type) {
+  return h('li', { class: 'meal-row empty' },
+    h('div', { class: 'meal-btn' },
+      h('span', { class: `meal-chip ${mealChipClass(type)}`, 'aria-hidden': 'true' }, MEAL_SHORT[type] || '他'),
+      h('span', { class: 'meal-name' }, '—'),
+      h('span', { class: 'meal-arrow', 'aria-hidden': 'true' }, '')));
+}
+
+function openRecipe(meal, day) {
+  const recipe = meal.recipe && typeof meal.recipe === 'object' ? meal.recipe : {};
+  const ingredients = Array.isArray(recipe.ingredients) ? recipe.ingredients.filter((ing) => ing && ing.name) : [];
+  const steps = Array.isArray(recipe.steps) ? recipe.steps.filter(Boolean) : [];
+  const servings = servingsLabel(recipe.servings);
+  const hasAny = Boolean(servings || recipe.timeMinutes || ingredients.length > 0 || steps.length > 0);
+
+  const kickerParts = [];
+  if (day.date) kickerParts.push(`${fmtShort(day.date)}${day.dayLabel ? ` (${day.dayLabel})` : ''}`);
+  else if (day.dayLabel) kickerParts.push(day.dayLabel);
+  kickerParts.push(MEAL_FULL[meal.type] || 'その他');
+
+  const chips = [];
+  if (servings) chips.push(h('span', { class: 'chip' }, servings));
+  if (recipe.timeMinutes) chips.push(h('span', { class: 'chip neutral' }, `調理 約${recipe.timeMinutes}分`));
+  if (ingredients.length > 0) chips.push(h('span', { class: 'chip neutral' }, `材料 ${ingredients.length}品`));
+
+  const bodyChildren = [];
+  if (hasAny) {
+    if (ingredients.length > 0) {
+      bodyChildren.push(h('section', { class: 'dialog-section' },
+        h('h3', {}, '材料'),
+        h('table', { class: 'ing-table' },
+          h('thead', {}, h('tr', {},
+            h('th', { scope: 'col' }, '材料'),
+            h('th', { scope: 'col' }, servings ? `分量（${servings}）` : '分量'))),
+          h('tbody', {}, ingredients.map((ing) => h('tr', {},
+            h('td', {}, ing.name, ing.category ? h('span', { class: 'ing-cat' }, ing.category) : null),
+            h('td', {}, ing.quantity || '—')))))));
+    }
+    if (steps.length > 0) {
+      bodyChildren.push(h('section', { class: 'dialog-section' },
+        h('h3', {}, '作り方'),
+        h('ol', { class: 'steps' }, steps.map((step) => h('li', {}, step)))));
+    }
+    if (ingredients.length === 0) bodyChildren.push(h('p', { class: 'muted-text' }, '材料の登録はありません。'));
+    if (steps.length === 0) bodyChildren.push(h('p', { class: 'muted-text' }, '作り方の登録はありません。'));
+  } else {
+    bodyChildren.push(h('p', { class: 'recipe-note' }, 'この料理のレシピは登録されていません。'));
+  }
+
+  const inner = h('div', { class: 'dialog-inner' },
+    h('header', { class: 'dialog-head' },
+      h('div', { class: 'dialog-head-main' },
+        h('p', { class: 'dialog-kicker' }, kickerParts.join(' · ')),
+        h('h2', { class: 'dialog-title', id: 'recipeTitle' }, meal.name),
+        chips.length > 0 ? h('div', { class: 'dialog-chips' }, chips) : null),
+      h('button', { class: 'dialog-close', type: 'button', 'aria-label': '閉じる', onClick: () => dialog.close() }, '×')),
+    h('div', { class: 'dialog-body' }, bodyChildren));
+
+  if (dialog.open) dialog.close();
+  dialog.replaceChildren(inner);
+  dialog.showModal();
+  dialog.querySelector('.dialog-body')?.scrollTo({ top: 0 });
+}
+
+function renderShopTab(menu) {
+  const items = menu.shoppingItems || [];
+  if (items.length === 0) {
+    return h('div', { class: 'empty-card' },
+      h('h2', { class: 'empty-title' }, '買い物リストは空です'),
+      h('p', { class: 'empty-lead' }, '献立のレシピに材料が登録されていると、ここに食材ごとの買い物リストが自動で作られます。'));
+  }
+  const total = items.length;
+  const remaining = items.filter((item) => !item.checked).length;
+
+  const summary = h('div', { class: 'shop-summary' },
+    h('div', { class: 'shop-summary-row' },
+      h('strong', { class: 'shop-summary-title' }, '買い物リスト'),
+      h('span', { class: `shop-remain${remaining === 0 ? ' done' : ''}`, id: 'shopRemainText' }, shopRemainText(remaining, total))),
+    h('div', {
+      class: 'progress', id: 'shopProgress', role: 'progressbar', 'aria-label': '買い物の進み具合',
+      'aria-valuemin': 0, 'aria-valuemax': total, 'aria-valuenow': total - remaining,
+    }, h('span', { class: 'progress-bar', id: 'shopProgressBar', style: { width: `${progressPercent(total - remaining, total)}%` } })));
+
+  const groups = new Map();
+  for (const item of items) {
+    if (!groups.has(item.category)) groups.set(item.category, []);
+    groups.get(item.category).push(item);
+  }
+
+  const grid = h('div', { class: 'shop-grid' }, [...groups.entries()].map(([category, groupItems]) => h('section', { class: 'shop-group' },
+    h('h3', { class: 'shop-group-title' },
+      h('span', {}, category),
+      h('span', { class: 'shop-group-count' }, `${groupItems.length}品`)),
+    h('ul', { class: 'shop-list' }, groupItems.map((item) => h('li', { class: `shop-item${item.checked ? ' done' : ''}` },
+      h('label', { class: 'shop-label' },
+        h('input', {
+          type: 'checkbox', checked: Boolean(item.checked),
+          onChange: (event) => toggleShopItem(menu, item, event),
+        }),
+        h('span', { class: 'item-name' }, item.name),
+        h('span', { class: 'shop-qty' }, item.quantity || '—'))))))));
+
+  return [summary, grid];
+}
+
+async function toggleShopItem(menu, item, event) {
+  const checkbox = event.target;
+  const checked = checkbox.checked;
+  const li = checkbox.closest('.shop-item');
+  item.checked = checked;
+  li?.classList.toggle('done', checked);
+  updateShopSummary(menu);
+  try {
+    await api(`/api/menus/${menu.id}/items/${item.id}`, { method: 'PATCH', body: { checked } });
+  } catch (err) {
+    item.checked = !checked;
+    checkbox.checked = !checked;
+    li?.classList.toggle('done', !checked);
+    updateShopSummary(menu);
+    toast(`チェックを保存できませんでした: ${err.message}`);
+  }
+}
+
+function updateShopSummary(menu) {
+  const items = menu.shoppingItems || [];
+  const total = items.length;
+  const remaining = items.filter((item) => !item.checked).length;
+
+  const remainEl = document.getElementById('shopRemainText');
+  if (remainEl) {
+    remainEl.textContent = shopRemainText(remaining, total);
+    remainEl.classList.toggle('done', remaining === 0);
+  }
+  const bar = document.getElementById('shopProgressBar');
+  if (bar) bar.style.width = `${progressPercent(total - remaining, total)}%`;
+  const progress = document.getElementById('shopProgress');
+  if (progress) progress.setAttribute('aria-valuenow', String(total - remaining));
+  const count = document.getElementById('tabShopCount');
+  if (count) {
+    count.textContent = `残り${remaining}`;
+    count.hidden = remaining === 0;
+    count.setAttribute('aria-label', `残り${remaining}品`);
+  }
+}
+
+// ---------- 起動 ----------
+
+async function init() {
+  try {
+    config = await api('/api/config');
+  } catch {
+    // 設定が取れなくても基本機能は動く
+  }
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) dialog.close();
+  });
+  window.addEventListener('hashchange', route);
+  await route();
+}
+
+init();

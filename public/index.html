@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="ChatGPTが作った献立・レシピ・買い物リストを献立表として保存できるローカルアプリ">
+  <title>こんだて帖 — ChatGPTの献立表</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232f5d46'/%3E%3Ctext x='32' y='45' font-size='38' text-anchor='middle' fill='%23fff8ec' font-family='serif'%3E献%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#/" aria-label="こんだて帖 ホーム">
+        <span class="brand-seal" aria-hidden="true">献</span>
+        <span class="brand-text">
+          <span class="brand-name">こんだて帖</span>
+          <span class="brand-sub">ChatGPTの献立表</span>
+        </span>
+      </a>
+      <a class="btn btn-primary btn-sm" href="#/new">＋ 新しい献立</a>
+    </div>
+  </header>
+
+  <main id="app" class="app" tabindex="-1">
+    <p class="loading">読み込み中…</p>
+  </main>
+
+  <dialog id="recipeDialog" class="recipe-dialog" aria-labelledby="recipeTitle"></dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <noscript><p class="noscript">このアプリを使うには JavaScript を有効にしてください。</p></noscript>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
