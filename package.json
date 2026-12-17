@@ -6,7 +6,7 @@
   "description": "ChatGPTが作った献立・レシピ・買い物リストを献立表として保存するローカルアプリ",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test tests/parser.test.js tests/api.test.js tests/auth.test.js",
+    "test": "node --test tests/parser.test.js tests/api.test.js tests/auth.test.js tests/prefs.test.js",
     "worker:dev": "wrangler dev",
     "worker:migrate": "wrangler d1 migrations apply kondatecho --local",
     "worker:deploy": "wrangler deploy"
