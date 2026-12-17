@@ -366,8 +366,118 @@ button, input, textarea, select {
   box-shadow: var(--shadow-hover);
 }
 
+.menu-grid.is-reordering .menu-card {
+  transition: none;
+}
+
+.reorder-hint {
+  margin: -8px 0 14px;
+  font-size: 0.78rem;
+  color: var(--muted);
+  line-height: 1.7;
+}
+
+.menu-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.drag-handle {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.drag-handle:hover {
+  color: var(--green);
+  background: var(--green-soft);
+}
+
+.drag-handle:active {
+  cursor: grabbing;
+}
+
+.drag-handle:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 1px;
+}
+
+.drag-grip {
+  display: block;
+  width: 12px;
+  height: 18px;
+  background-image: radial-gradient(currentColor 1.5px, transparent 1.7px);
+  background-size: 6px 6px;
+}
+
+.menu-card.dragging {
+  opacity: 0.45;
+  outline: 2px dashed var(--green);
+  outline-offset: -2px;
+}
+
+.menu-card-ghost {
+  position: fixed;
+  z-index: 60;
+  margin: 0;
+  pointer-events: none;
+  opacity: 0.94;
+  box-shadow: var(--shadow-hover);
+  transform: rotate(-1.2deg) scale(1.02);
+}
+
+.menu-grid.is-reordering .menu-card:hover {
+  transform: none;
+  box-shadow: var(--shadow);
+}
+
+.menu-card.drop-before::before,
+.menu-card.drop-after::before {
+  content: "";
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  width: 4px;
+  border-radius: 999px;
+  background: var(--green);
+  box-shadow: 0 0 0 3px var(--green-soft);
+  pointer-events: none;
+}
+
+.menu-card.drop-before {
+  position: relative;
+}
+
+.menu-card.drop-after {
+  position: relative;
+}
+
+.menu-card.drop-before::before {
+  left: -11px;
+}
+
+.menu-card.drop-after::before {
+  right: -11px;
+}
+
 .card-period {
-  align-self: flex-start;
+  align-self: center;
   font-size: 0.76rem;
   font-weight: 600;
   letter-spacing: 0.03em;

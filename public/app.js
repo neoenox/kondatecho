@@ -251,6 +251,9 @@ async function renderHome(seq) {
       h('div', { class: 'section-head' },
         h('h2', { class: 'section-title' }, '保存した献立'),
         h('span', { class: 'section-count' }, `${menus.length} 帖`)),
+      menus.length > 1
+        ? h('p', { class: 'reorder-hint' }, 'カード右上のつまみをドラッグして並べ替えできます（キーボードはつまみにフォーカスして ↑↓ キー）。')
+        : null,
       h('div', { class: 'menu-grid' }, menus.map((menu) => menuCard(menu))));
   }
 
@@ -262,8 +265,17 @@ function menuCard(menu) {
   const remaining = menu.itemCount - menu.checkedCount;
   let shopStat = '買い物リストなし';
   if (menu.itemCount > 0) shopStat = remaining === 0 ? '買い物リスト完了' : `買い物 残り ${remaining}品`;
-  return h('article', { class: 'menu-card' },
-    h('span', { class: 'card-period' }, periodRange(menu.startDate, menu.endDate)),
+  const card = h('article', { class: 'menu-card', dataset: { menuId: String(menu.id) } },
+    h('div', { class: 'menu-card-top' },
+      h('span', { class: 'card-period' }, periodRange(menu.startDate, menu.endDate)),
+      h('button', {
+        class: 'drag-handle',
+        type: 'button',
+        'aria-label': `「${menu.title}」を並べ替える（ドラッグ、または矢印キー）`,
+        title: 'ドラッグ、または ↑↓ キーで並べ替え',
+        onPointerDown: (event) => startMenuDrag(event, card),
+        onKeyDown: (event) => handleMenuReorderKey(event, card),
+      }, h('span', { class: 'drag-grip', 'aria-hidden': 'true' }))),
     h('h3', { class: 'menu-card-title' }, h('a', { href }, menu.title)),
     h('div', { class: 'menu-card-stats' },
       h('span', {}, `${menu.dayCount}日分`),
@@ -274,6 +286,177 @@ function menuCard(menu) {
       h('div', { class: 'menu-card-actions' },
         h('button', { class: 'card-delete', type: 'button', 'aria-label': `「${menu.title}」を削除`, onClick: () => handleDelete(menu) }, '削除'),
         h('a', { class: 'card-open', href, 'aria-label': `「${menu.title}」を開く` }, '開く →'))));
+  return card;
+}
+
+// ---------- 献立一覧の並び替え（ドラッグ＆ドロップ・キーボード） ----------
+
+let dragState = null;
+let orderSaveTail = Promise.resolve();
+
+function cardMenuIds(grid) {
+  return [...grid.querySelectorAll('.menu-card')].map((card) => Number(card.dataset.menuId));
+}
+
+/** 並び順をサーバーに保存する。続けて操作しても最後の並び順が残るように順番に送る。 */
+function queueOrderSave(grid, successMessage) {
+  orderSaveTail = orderSaveTail
+    .then(async () => {
+      if (!grid.isConnected) return;
+      const ids = cardMenuIds(grid);
+      try {
+        await api('/api/menus/order', { method: 'PATCH', body: { ids } });
+        if (successMessage) toast(successMessage);
+      } catch (err) {
+        toast(`並び順を保存できませんでした: ${err.message}`);
+        const hash = location.hash;
+        if (grid.isConnected && (hash === '' || hash === '#/' || hash === '#/')) route();
+      }
+    })
+    .catch(() => {});
+  return orderSaveTail;
+}
+
+function startMenuDrag(event, card) {
+  if (dragState) return;
+  if (event.pointerType === 'mouse' && event.button !== 0) return;
+  const grid = card.parentElement;
+  if (!grid || !grid.classList.contains('menu-grid')) return;
+  event.preventDefault();
+  const handle = event.currentTarget;
+  handle.focus({ preventScroll: true });
+
+  const rect = card.getBoundingClientRect();
+  const ghost = card.cloneNode(true);
+  ghost.classList.add('menu-card-ghost');
+  ghost.setAttribute('aria-hidden', 'true');
+  ghost.inert = true;
+  ghost.style.width = `${rect.width}px`;
+  ghost.style.height = `${rect.height}px`;
+  document.body.appendChild(ghost);
+
+  dragState = {
+    card,
+    grid,
+    ghost,
+    pointerId: event.pointerId,
+    offsetX: event.clientX - rect.left,
+    offsetY: event.clientY - rect.top,
+    initialOrder: cardMenuIds(grid).join(','),
+    drop: null,
+  };
+  card.classList.add('dragging');
+  grid.classList.add('is-reordering');
+  try {
+    handle.setPointerCapture(event.pointerId);
+  } catch {
+    // ポインタキャプチャ非対応でも document の pointermove で追跡する
+  }
+  document.addEventListener('pointermove', onDragMove);
+  document.addEventListener('pointerup', onDragEnd);
+  document.addEventListener('pointercancel', onDragCancel);
+  positionDragGhost(event.clientX, event.clientY);
+  updateDropTarget(event.clientX, event.clientY);
+}
+
+function positionDragGhost(x, y) {
+  if (!dragState) return;
+  dragState.ghost.style.left = `${x - dragState.offsetX}px`;
+  dragState.ghost.style.top = `${y - dragState.offsetY}px`;
+}
+
+function clearDropMarks(grid) {
+  for (const el of grid.querySelectorAll('.drop-before, .drop-after')) {
+    el.classList.remove('drop-before', 'drop-after');
+  }
+}
+
+function updateDropTarget(x, y) {
+  const { grid, card } = dragState;
+  clearDropMarks(grid);
+  const cards = [...grid.querySelectorAll('.menu-card')].filter((candidate) => candidate !== card);
+  if (cards.length === 0) {
+    dragState.drop = null;
+    return;
+  }
+  let nearest = null;
+  let nearestDistance = Infinity;
+  for (const candidate of cards) {
+    const r = candidate.getBoundingClientRect();
+    const distance = (x - (r.left + r.width / 2)) ** 2 + (y - (r.top + r.height / 2)) ** 2;
+    if (distance < nearestDistance) {
+      nearestDistance = distance;
+      nearest = candidate;
+    }
+  }
+  const r = nearest.getBoundingClientRect();
+  const cx = r.left + r.width / 2;
+  const cy = r.top + r.height / 2;
+  const band = r.height * 0.25;
+  let after;
+  if (y < cy - band) after = false;
+  else if (y > cy + band) after = true;
+  else after = x > cx;
+  nearest.classList.add(after ? 'drop-after' : 'drop-before');
+  dragState.drop = { target: nearest, after };
+}
+
+function onDragMove(event) {
+  if (!dragState || event.pointerId !== dragState.pointerId) return;
+  event.preventDefault();
+  positionDragGhost(event.clientX, event.clientY);
+  updateDropTarget(event.clientX, event.clientY);
+}
+
+function finishDrag() {
+  const state = dragState;
+  if (!state) return null;
+  dragState = null;
+  document.removeEventListener('pointermove', onDragMove);
+  document.removeEventListener('pointerup', onDragEnd);
+  document.removeEventListener('pointercancel', onDragCancel);
+  state.ghost.remove();
+  state.card.classList.remove('dragging');
+  state.grid.classList.remove('is-reordering');
+  clearDropMarks(state.grid);
+  return state;
+}
+
+function onDragEnd(event) {
+  if (!dragState || event.pointerId !== dragState.pointerId) return;
+  const state = finishDrag();
+  if (!state) return;
+  const { card, grid, drop, initialOrder } = state;
+  if (drop && drop.target.isConnected) {
+    grid.insertBefore(card, drop.after ? drop.target.nextSibling : drop.target);
+  }
+  if (cardMenuIds(grid).join(',') !== initialOrder) {
+    queueOrderSave(grid, '並び順を保存しました');
+  }
+}
+
+function onDragCancel(event) {
+  if (!dragState || event.pointerId !== dragState.pointerId) return;
+  finishDrag();
+}
+
+function handleMenuReorderKey(event, card) {
+  if (event.altKey || event.ctrlKey || event.metaKey) return;
+  let dir = 0;
+  if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') dir = -1;
+  else if (event.key === 'ArrowDown' || event.key === 'ArrowRight') dir = 1;
+  if (dir === 0) return;
+  event.preventDefault();
+  const grid = card.parentElement;
+  if (!grid) return;
+  const cards = [...grid.querySelectorAll('.menu-card')];
+  const index = cards.indexOf(card);
+  const nextIndex = index + dir;
+  if (index < 0 || nextIndex < 0 || nextIndex >= cards.length) return;
+  grid.insertBefore(card, dir < 0 ? cards[nextIndex] : cards[nextIndex].nextSibling);
+  card.querySelector('.drag-handle')?.focus({ preventScroll: true });
+  const title = card.querySelector('.menu-card-title')?.textContent?.trim() || '献立';
+  queueOrderSave(grid, `「${title}」を${dir < 0 ? '前' : '後ろ'}に移動しました`);
 }
 
 async function handleDelete(menu) {
