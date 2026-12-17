@@ -501,6 +501,12 @@ function formPayload() {
   };
 }
 
+// 次回も同じ条件で作れるように、献立を保存するときに残す入力内容
+function formPrefs() {
+  const { meals, days, servings, notes } = formPayload();
+  return { meals, days, servings, notes };
+}
+
 function refreshPrompt() {
   clearTimeout(promptTimer);
   promptTimer = setTimeout(loadPrompt, 200);
@@ -715,6 +721,7 @@ async function handleParse({ btn, statusEl, pasteArea }) {
       warnings: res.warnings || [],
       source: 'chatgpt',
       shoppingCount: res.shoppingCount,
+      prefs: formPrefs(),
     };
     const mealCount = res.plan.days.reduce((n, day) => n + day.meals.length, 0);
     setStatus(statusEl, 'ok', `読み取りました：${res.plan.days.length}日分・${mealCount}品。プレビューを確認して保存してください。`);
@@ -745,6 +752,7 @@ async function handleGenerate({ btn, statusEl }) {
       warnings: res.warnings || [],
       source: 'api',
       shoppingCount: res.shoppingCount,
+      prefs: formPrefs(),
     };
     const mealCount = res.plan.days.reduce((n, day) => n + day.meals.length, 0);
     setStatus(statusEl, 'ok', `生成しました：${res.plan.days.length}日分・${mealCount}品。プレビューを確認して保存してください。`);
@@ -838,7 +846,7 @@ async function savePreview(btn, previewArea) {
   try {
     const res = await api('/api/menus', {
       method: 'POST',
-      body: { plan: state.plan, source: state.source },
+      body: { plan: state.plan, source: state.source, prefs: state.prefs },
     });
     if (previewState !== state) return;
     previewState = null;
@@ -1151,9 +1159,22 @@ function updateShopSummary(menu) {
 
 // ---------- 起動 ----------
 
+function applyFormPrefs(prefs) {
+  if (!prefs || typeof prefs !== 'object') return;
+  if (Array.isArray(prefs.meals) && prefs.meals.length > 0) {
+    newForm.meals = ['breakfast', 'lunch', 'dinner'].filter((t) => prefs.meals.includes(t));
+  }
+  if (prefs.days != null) newForm.days = String(prefs.days);
+  if (prefs.servings != null) newForm.servings = String(prefs.servings);
+  if (typeof prefs.notes === 'string') newForm.notes = prefs.notes;
+}
+
 async function init() {
   try {
-    config = await api('/api/config');
+    const [configRes, prefsRes] = await Promise.allSettled([api('/api/config'), api('/api/prefs')]);
+    if (configRes.status === 'fulfilled') config = configRes.value;
+    // 前回の「新しい献立」の入力内容があれば、フォームの初期値に使う
+    if (prefsRes.status === 'fulfilled') applyFormPrefs(prefsRes.value.prefs);
   } catch {
     // 設定が取れなくても基本機能は動く
   }
