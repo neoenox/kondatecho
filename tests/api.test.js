@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
 import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import { createApp } from '../server.js';
 
@@ -440,6 +444,178 @@ test('API: Content-Type・サイズ・JSON構造・ID を検証する', async (t
 
   const unsafeId = await fetch(app.base + '/api/menus/9007199254740993');
   assert.equal(unsafeId.status, 400);
+});
+
+test('API: 献立一覧の並び順を保存し、一覧の読み直しでも保たれる', async (t) => {
+  const app = await startApp();
+  t.after(() => app.close());
+
+  const parsed = await app.request('/api/parse', { method: 'POST', body: { text: sampleText } });
+  const basePlan = parsed.data.plan;
+  const save = async (title) => {
+    const res = await app.request('/api/menus', {
+      method: 'POST',
+      body: { plan: { ...basePlan, title } },
+    });
+    assert.equal(res.status, 201);
+    return res.data.menu;
+  };
+  const a = await save('A');
+  const b = await save('B');
+  const c = await save('C');
+
+  const listIds = async () => (await app.request('/api/menus')).data.menus.map((m) => m.id);
+  // 新しく保存した献立が先頭に並ぶ
+  assert.deepEqual(await listIds(), [c.id, b.id, a.id]);
+
+  // 並べ替えを保存する
+  const reorder = await app.request('/api/menus/order', {
+    method: 'PATCH',
+    body: { ids: [a.id, c.id, b.id] },
+  });
+  assert.equal(reorder.status, 200);
+  assert.deepEqual(reorder.data.ids, [a.id, c.id, b.id]);
+  // 一覧を読み直しても（再読み込み相当）新しい順番のまま
+  assert.deepEqual(await listIds(), [a.id, c.id, b.id]);
+
+  // 並べ替えの後も詳細の取得やチェックは今までどおり使える
+  const detail = await app.request(`/api/menus/${a.id}`);
+  assert.equal(detail.status, 200);
+  assert.equal(detail.data.menu.title, 'A');
+  assert.equal(detail.data.menu.days.length, 2);
+  const item = detail.data.menu.shoppingItems[0];
+  const check = await app.request(`/api/menus/${a.id}/items/${item.id}`, {
+    method: 'PATCH',
+    body: { checked: true },
+  });
+  assert.equal(check.status, 200);
+  assert.deepEqual(await listIds(), [a.id, c.id, b.id]);
+
+  // 新しい献立は並べ替え後の一覧でも先頭に入る
+  const d = await save('D');
+  assert.deepEqual(await listIds(), [d.id, a.id, c.id, b.id]);
+
+  // 異常系: 空・重複・未知のID・一部だけ・非整数は並び順を変えない
+  const before = await listIds();
+  for (const body of [
+    {},
+    { ids: [] },
+    { ids: 'not-array' },
+    { ids: [a.id, a.id] },
+    { ids: [a.id, c.id] },
+    { ids: [a.id, c.id, b.id, 99999] },
+    { ids: [a.id, c.id, b.id, -1] },
+    { ids: [a.id, c.id, b.id, 1.5] },
+  ]) {
+    const res = await app.request('/api/menus/order', { method: 'PATCH', body });
+    assert.equal(res.status, 400, JSON.stringify(body));
+    assert.ok(res.data.error);
+  }
+  assert.deepEqual(await listIds(), before);
+
+  // 削除した献立を含む並び順は保存できない
+  const del = await app.request(`/api/menus/${b.id}`, { method: 'DELETE' });
+  assert.equal(del.status, 204);
+  const stale = await app.request('/api/menus/order', {
+    method: 'PATCH',
+    body: { ids: [a.id, c.id, b.id, d.id] },
+  });
+  assert.equal(stale.status, 400);
+  const remaining = await app.request('/api/menus/order', {
+    method: 'PATCH',
+    body: { ids: [d.id, c.id, a.id] },
+  });
+  assert.equal(remaining.status, 200);
+  assert.deepEqual(await listIds(), [d.id, c.id, a.id]);
+
+  // GET は受け付けない
+  const wrongMethod = await app.request('/api/menus/order');
+  assert.equal(wrongMethod.status, 404);
+});
+
+test('API: 並び替え列のない既存DBは、これまでの表示順のまま位置を埋めて移行する', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'kondatecho-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'legacy.db');
+
+  // 旧バージョンのスキーマ（position 列なし・user_id 列あり）で既存データを作る
+  const legacy = new DatabaseSync(dbPath);
+  legacy.exec(`
+    CREATE TABLE menus (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      start_date TEXT,
+      source TEXT NOT NULL DEFAULT 'chatgpt',
+      user_id INTEGER,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE days (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      menu_id INTEGER NOT NULL REFERENCES menus(id) ON DELETE CASCADE,
+      date TEXT,
+      day_label TEXT NOT NULL,
+      position INTEGER NOT NULL
+    );
+    CREATE TABLE meals (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      day_id INTEGER NOT NULL REFERENCES days(id) ON DELETE CASCADE,
+      type TEXT NOT NULL,
+      name TEXT NOT NULL,
+      recipe_json TEXT NOT NULL,
+      position INTEGER NOT NULL
+    );
+    CREATE TABLE shopping_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      menu_id INTEGER NOT NULL REFERENCES menus(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      quantity TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT 'その他',
+      checked INTEGER NOT NULL DEFAULT 0,
+      position INTEGER NOT NULL
+    );
+  `);
+  const insert = legacy.prepare(
+    'INSERT INTO menus (title, start_date, source, user_id, created_at) VALUES (?, ?, ?, NULL, ?)',
+  );
+  insert.run('古い献立', '2026-12-01', 'chatgpt', '2026-12-01T00:00:00.000Z');
+  insert.run('中くらいの献立', '2026-12-02', 'api', '2026-12-02T00:00:00.000Z');
+  insert.run('新しい献立', '2026-12-03', 'chatgpt', '2026-12-03T00:00:00.000Z');
+  legacy.close();
+
+  const server = createApp({ dbPath, apiKey: '' });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const request = async (path, { method = 'GET', body } = {}) => {
+    const payload = body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+    const res = await fetch(base + path, { method, ...payload });
+    const text = await res.text();
+    return { status: res.status, data: text ? JSON.parse(text) : null };
+  };
+  const close = () => new Promise((resolve) => server.close(() => resolve()));
+  t.after(() => close());
+
+  // 移行前と同じ順番（作成日時の新しい順）で読める
+  const list = await request('/api/menus');
+  assert.equal(list.status, 200);
+  assert.deepEqual(list.data.menus.map((m) => m.title), ['新しい献立', '中くらいの献立', '古い献立']);
+  assert.equal(list.data.menus[1].source, 'api');
+
+  // 並べ替えを保存してから開き直しても保たれる
+  const ids = list.data.menus.map((m) => m.id);
+  const reorder = await request('/api/menus/order', {
+    method: 'PATCH',
+    body: { ids: [ids[2], ids[0], ids[1]] },
+  });
+  assert.equal(reorder.status, 200);
+  await close();
+
+  const server2 = createApp({ dbPath, apiKey: '' });
+  server2.listen(0, '127.0.0.1');
+  await once(server2, 'listening');
+  t.after(() => new Promise((resolve) => server2.close(() => resolve())));
+  const reopened = await fetch(`http://127.0.0.1:${server2.address().port}/api/menus`).then((r) => r.json());
+  assert.deepEqual(reopened.menus.map((m) => m.title), ['古い献立', '新しい献立', '中くらいの献立']);
 });
 
 test('API: OpenAI 生成の同時実行数を制限する', async (t) => {

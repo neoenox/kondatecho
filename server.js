@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { createApiHandler, HttpError } from './lib/api.js';
-import { createMenu, deleteMenu, getMenu, listMenus, openDb, setItemChecked } from './lib/db.js';
+import { createMenu, deleteMenu, getMenu, listMenus, openDb, reorderMenus, setItemChecked } from './lib/db.js';
 import { PlanParseError } from './lib/parser.js';
 
 const DEFAULT_DB = fileURLToPath(new URL('./data/app.db', import.meta.url));
@@ -138,6 +138,7 @@ export function createApp({
     getMenu: (id, userId) => getMenu(sqlite, id, userId ?? null),
     createMenu: (plan, source, userId) => createMenu(sqlite, plan, source, userId ?? null),
     deleteMenu: (id, userId) => deleteMenu(sqlite, id, userId ?? null),
+    reorderMenus: (ids, userId) => reorderMenus(sqlite, ids, userId ?? null),
     setItemChecked: (menuId, itemId, checked, userId) => setItemChecked(sqlite, menuId, itemId, checked, userId ?? null),
   };
   const handleApi = createApiHandler({ db, apiKey, model, fetchImpl });
