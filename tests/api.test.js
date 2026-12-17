@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import http from 'node:http';
 
 import { createApp } from '../server.js';
 
@@ -349,6 +350,7 @@ test('API: APIキーがあれば OpenAI を呼んで献立を返す（モック�
   assert.match(calls[0].url, /api\.openai\.com\/v1\/chat\/completions$/);
   assert.equal(calls[0].init.headers.Authorization, 'Bearer sk-test');
   assert.equal(calls[0].body.model, 'gpt-test');
+  assert.equal(calls[0].body.max_tokens, 4096);
   assert.equal(calls[0].body.response_format.type, 'json_object');
   assert.match(calls[0].body.messages[1].content, /和食中心/);
 
@@ -368,7 +370,8 @@ test('API: OpenAI のエラーや接続失敗は 502 として返す（モック
   t.after(() => app.close());
   const res = await app.request('/api/generate', { method: 'POST', body: {} });
   assert.equal(res.status, 502);
-  assert.match(res.data.error, /Incorrect API key provided/);
+  assert.match(res.data.error, /HTTP 401/);
+  assert.doesNotMatch(res.data.error, /Incorrect API key/);
 
   const throwingFetch = async () => {
     throw new TypeError('fetch failed');
@@ -377,5 +380,87 @@ test('API: OpenAI のエラーや接続失敗は 502 として返す（モック
   t.after(() => app2.close());
   const res2 = await app2.request('/api/generate', { method: 'POST', body: {} });
   assert.equal(res2.status, 502);
-  assert.match(res2.data.error, /接続できませんでした/);
+  assert.match(res2.data.error, /通信に失敗しました/);
+});
+
+test('API: Host / Origin / Sec-Fetch-Site を検証する', async (t) => {
+  const app = await startApp();
+  t.after(() => app.close());
+
+  const rawGet = (headers) =>
+    new Promise((resolve, reject) => {
+      const req = http.request(
+        { host: '127.0.0.1', port: app.server.address().port, path: '/api/menus', method: 'GET', headers },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode));
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+
+  assert.equal(await rawGet({ Host: 'evil.example' }), 403);
+  assert.equal(await rawGet({ Host: '127.0.0.1' }), 200);
+  assert.equal(await rawGet({ Origin: 'https://evil.example' }), 403);
+  assert.equal(await rawGet({ Origin: 'http://127.0.0.1:3000' }), 200);
+
+  const crossSitePost = await fetch(app.base + '/api/prompt', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' },
+    body: '{}',
+  });
+  assert.equal(crossSitePost.status, 403);
+});
+
+test('API: Content-Type・サイズ・JSON構造・ID を検証する', async (t) => {
+  const app = await startApp();
+  t.after(() => app.close());
+
+  const plain = await fetch(app.base + '/api/prompt', {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain' },
+    body: JSON.stringify({ days: 1 }),
+  });
+  assert.equal(plain.status, 415);
+
+  const arrayBody = await fetch(app.base + '/api/prompt', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '[]',
+  });
+  assert.equal(arrayBody.status, 400);
+
+  const oversized = await fetch(app.base + '/api/parse', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'a'.repeat(2 * 1024 * 1024) }),
+  });
+  assert.equal(oversized.status, 413);
+
+  const unsafeId = await fetch(app.base + '/api/menus/9007199254740993');
+  assert.equal(unsafeId.status, 400);
+});
+
+test('API: OpenAI 生成の同時実行数を制限する', async (t) => {
+  const fakeFetch = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(samplePlan) } }] }), {
+      status: 200,
+    });
+  };
+  const app = await startApp({ apiKey: 'sk-test', fetchImpl: fakeFetch });
+  t.after(() => app.close());
+
+  const generate = () =>
+    fetch(app.base + '/api/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+  const results = await Promise.all([generate(), generate(), generate()]);
+  assert.deepEqual(
+    results.map((r) => r.status).sort(),
+    [200, 200, 429],
+  );
 });

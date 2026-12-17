@@ -4,11 +4,9 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { aggregateShopping } from './lib/aggregate.js';
-import { CATEGORIES } from './lib/meta.js';
+import { createApiHandler, HttpError } from './lib/api.js';
 import { createMenu, deleteMenu, getMenu, listMenus, openDb, setItemChecked } from './lib/db.js';
-import { normalizePlan, parseChatGPTResponse, PlanParseError } from './lib/parser.js';
-import { buildPrompt } from './lib/prompt.js';
+import { PlanParseError } from './lib/parser.js';
 
 const DEFAULT_DB = fileURLToPath(new URL('./data/app.db', import.meta.url));
 
@@ -20,11 +18,40 @@ const STATIC_FILES = {
 };
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const ALLOWED_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1']);
 
-class HttpError extends Error {
-  constructor(status, message) {
-    super(message);
-    this.status = status;
+function hostnameOf(host) {
+  const value = String(host ?? '').trim().toLowerCase();
+  if (value.startsWith('[')) {
+    const end = value.indexOf(']');
+    return end === -1 ? null : value.slice(1, end);
+  }
+  return value.split(':')[0] || null;
+}
+
+/** ループバック宛のリクエストだけを受け付ける（DNS rebinding 対策） */
+function verifyRequestBoundary(req) {
+  if (!ALLOWED_HOSTNAMES.has(hostnameOf(req.headers.host))) {
+    throw new HttpError(403, '許可されていないHostです。');
+  }
+  const origin = req.headers.origin;
+  if (origin !== undefined) {
+    let allowed = false;
+    try {
+      const url = new URL(String(origin));
+      allowed = url.protocol === 'http:' && ALLOWED_HOSTNAMES.has(hostnameOf(url.host));
+    } catch {
+      allowed = false;
+    }
+    if (!allowed) throw new HttpError(403, '許可されていないOriginです。');
+  }
+}
+
+/** 状態変更APIへのクロスサイトからのリクエストを拒否する（通常のページ遷移は許可） */
+function verifyStateChangeFetch(req) {
+  const site = req.headers['sec-fetch-site'];
+  if (typeof site === 'string' && site !== 'same-origin' && site !== 'none') {
+    throw new HttpError(403, 'クロスサイトからのリクエストは許可されていません。');
   }
 }
 
@@ -40,6 +67,20 @@ function sendJson(res, status, data) {
 }
 
 async function readJson(req) {
+  const contentType = String(req.headers['content-type'] || '');
+  if (!/^application\/json(?:\s*;|$)/i.test(contentType)) {
+    throw new HttpError(415, 'Content-Typeはapplication/jsonを指定してください。');
+  }
+  const rawLength = req.headers['content-length'];
+  if (rawLength !== undefined) {
+    if (!/^\d+$/.test(String(rawLength))) {
+      throw new HttpError(400, 'Content-Lengthが不正です。');
+    }
+    const length = Number(rawLength);
+    if (!Number.isSafeInteger(length) || length > MAX_BODY_BYTES) {
+      throw new HttpError(413, 'リクエストが大きすぎます。');
+    }
+  }
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
@@ -50,16 +91,16 @@ async function readJson(req) {
     chunks.push(chunk);
   }
   if (size === 0) return {};
+  let value;
   try {
-    const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    return value && typeof value === 'object' ? value : {};
+    value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } catch {
     throw new HttpError(400, 'リクエストをJSONとして読み取れませんでした。');
   }
-}
-
-function countShopping(plan) {
-  return aggregateShopping(plan.days.flatMap((day) => day.meals)).length;
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new HttpError(400, 'JSONオブジェクトを指定してください。');
+  }
+  return value;
 }
 
 /** .env を簡易読み込み（既に設定済みの環境変数は上書きしない） */
@@ -90,138 +131,38 @@ export function createApp({
   model = process.env.OPENAI_MODEL || 'gpt-4o-mini',
   fetchImpl = globalThis.fetch,
 } = {}) {
-  const db = openDb(dbPath);
+  const sqlite = openDb(dbPath);
+  // ローカル版は単一ユーザー扱い（userId は null）。Workers 版ではログインしたユーザーを渡す。
+  const db = {
+    listMenus: (userId) => listMenus(sqlite, userId ?? null),
+    getMenu: (id, userId) => getMenu(sqlite, id, userId ?? null),
+    createMenu: (plan, source, userId) => createMenu(sqlite, plan, source, userId ?? null),
+    deleteMenu: (id, userId) => deleteMenu(sqlite, id, userId ?? null),
+    setItemChecked: (menuId, itemId, checked, userId) => setItemChecked(sqlite, menuId, itemId, checked, userId ?? null),
+  };
+  const handleApi = createApiHandler({ db, apiKey, model, fetchImpl });
 
-  async function generateWithOpenAI(body) {
-    if (!apiKey) {
-      throw new HttpError(
-        400,
-        'OpenAI APIで直接生成するには、環境変数 OPENAI_API_KEY を設定してサーバーを起動してください。',
-      );
-    }
-    if (typeof fetchImpl !== 'function') {
-      throw new HttpError(500, 'この環境では fetch が使えないため、OpenAI APIで生成できません。');
-    }
-    const prompt = buildPrompt(body);
-    let response;
-    try {
-      response = await fetchImpl('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: 'system', content: 'あなたは献立プランナーです。指示されたJSONオブジェクトだけを出力し、説明文は付けないでください。' },
-            { role: 'user', content: prompt },
-          ],
-          response_format: { type: 'json_object' },
-        }),
-        signal: AbortSignal.timeout(120000),
-      });
-    } catch (err) {
-      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
-        throw new HttpError(504, 'OpenAI APIの応答がタイムアウトしました。時間をおいて試してください。');
-      }
-      throw new HttpError(502, `OpenAI APIに接続できませんでした: ${err?.message || err}`);
+  async function handle(req, res) {
+    verifyRequestBoundary(req);
+    const url = new URL(req.url || '/', 'http://localhost');
+    const path = url.pathname;
+
+    // ローカル版にアカウントはないが、画面のログアウトリンクを壊さないようにする
+    if (path === '/logout' && req.method === 'GET') {
+      res.writeHead(302, { Location: '/', 'Cache-Control': 'no-store' });
+      res.end();
+      return;
     }
 
-    const rawText = await response.text();
-    let data;
-    try {
-      data = JSON.parse(rawText);
-    } catch {
-      throw new HttpError(502, 'OpenAI APIから想定外の応答が返りました。');
-    }
-    if (!response.ok) {
-      const detail = data?.error?.message || `HTTP ${response.status}`;
-      throw new HttpError(502, `OpenAI APIエラー: ${String(detail).slice(0, 300)}`);
-    }
-    const content = data?.choices?.[0]?.message?.content;
-    if (typeof content !== 'string' || !content.trim()) {
-      throw new HttpError(502, 'OpenAI APIから献立の本文が返りませんでした。');
-    }
-    const { plan, warnings } = parseChatGPTResponse(content);
-    return { plan, warnings };
-  }
-
-  async function handleApi(req, res, path) {
-    if (req.method === 'GET' && path === '/api/config') {
-      return sendJson(res, 200, { aiEnabled: Boolean(apiKey), model, categories: CATEGORIES });
-    }
-
-    if (req.method === 'POST' && path === '/api/prompt') {
-      const body = await readJson(req);
-      return sendJson(res, 200, { prompt: buildPrompt(body) });
-    }
-
-    if (req.method === 'POST' && path === '/api/parse') {
-      const body = await readJson(req);
-      if (typeof body.text !== 'string' || !body.text.trim()) {
-        throw new HttpError(400, 'ChatGPTの返答テキストが空です。');
-      }
-      const { plan, warnings } = parseChatGPTResponse(body.text, body.defaults || {});
-      return sendJson(res, 200, { plan, warnings, shoppingCount: countShopping(plan) });
-    }
-
-    if (req.method === 'POST' && path === '/api/generate') {
-      const body = await readJson(req);
-      const { plan, warnings } = await generateWithOpenAI(body);
-      return sendJson(res, 200, { plan, warnings, shoppingCount: countShopping(plan) });
-    }
-
-    if (req.method === 'GET' && path === '/api/menus') {
-      return sendJson(res, 200, { menus: listMenus(db) });
-    }
-
-    if (req.method === 'POST' && path === '/api/menus') {
-      const body = await readJson(req);
-      const source = body.source === 'api' ? 'api' : 'chatgpt';
-      const { plan } = normalizePlan(body.plan ?? body);
-      const menu = createMenu(db, plan, source);
-      return sendJson(res, 201, { menu });
-    }
-
-    const menuMatch = /^\/api\/menus\/(\d+)$/.exec(path);
-    if (menuMatch) {
-      const id = Number(menuMatch[1]);
-      if (req.method === 'GET') {
-        const menu = getMenu(db, id);
-        if (!menu) throw new HttpError(404, '献立が見つかりませんでした。');
-        return sendJson(res, 200, { menu });
-      }
-      if (req.method === 'DELETE') {
-        if (!deleteMenu(db, id)) throw new HttpError(404, '献立が見つかりませんでした。');
+    if (path.startsWith('/api/')) {
+      if (req.method !== 'GET' && req.method !== 'HEAD') verifyStateChangeFetch(req);
+      const result = await handleApi({ method: req.method, path, readJson: () => readJson(req), userId: null });
+      if (result.status === 204) {
         res.writeHead(204, { 'Cache-Control': 'no-store' });
         res.end();
         return;
       }
-      throw new HttpError(405, 'この操作には対応していません。');
-    }
-
-    const itemMatch = /^\/api\/menus\/(\d+)\/items\/(\d+)$/.exec(path);
-    if (itemMatch) {
-      if (req.method !== 'PATCH') throw new HttpError(405, 'この操作には対応していません。');
-      const body = await readJson(req);
-      if (typeof body.checked !== 'boolean') {
-        throw new HttpError(400, 'checked は true か false で指定してください。');
-      }
-      const item = setItemChecked(db, Number(itemMatch[1]), Number(itemMatch[2]), body.checked);
-      if (!item) throw new HttpError(404, '買い物リストの項目が見つかりませんでした。');
-      return sendJson(res, 200, { item });
-    }
-
-    throw new HttpError(404, 'APIが見つかりませんでした。');
-  }
-
-  async function handle(req, res) {
-    const url = new URL(req.url || '/', 'http://localhost');
-    const path = url.pathname;
-
-    if (path.startsWith('/api/')) {
-      await handleApi(req, res, path);
+      sendJson(res, result.status, result.body);
       return;
     }
 
@@ -259,9 +200,14 @@ export function createApp({
     });
   });
 
+  server.headersTimeout = 15_000;
+  server.requestTimeout = 30_000;
+  server.timeout = 0;
+  server.keepAliveTimeout = 5_000;
+
   server.on('close', () => {
     try {
-      db.close();
+      sqlite.close();
     } catch {
       // すでに閉じている場合は無視
     }

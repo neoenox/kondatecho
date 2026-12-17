@@ -1,0 +1,6 @@
+# `npx wrangler dev` 用のローカル秘密情報（.dev.vars にコピーして使う・gitignore 対象）
+# 本番では `npx wrangler secret put <NAME>` で設定する
+OPENAI_API_KEY=
+OPENAI_MODEL=gpt-4o-mini
+# 設定すると新規登録に招待コードが必要になる
+SIGNUP_CODE=

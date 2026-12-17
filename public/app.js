@@ -116,12 +116,16 @@ async function api(path, { method = 'GET', body } = {}) {
   try {
     data = await res.json();
   } catch {
+    if (res.ok) throw new Error('サーバーの応答を読み取れませんでした。');
     data = {};
   }
   if (!res.ok) {
-    const err = new Error(data.error || `通信に失敗しました（${res.status}）`);
+    const err = new Error((data && data.error) || `通信に失敗しました（${res.status}）`);
     err.status = res.status;
     throw err;
+  }
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('サーバーから想定外の応答が返りました。');
   }
   return data;
 }
@@ -193,7 +197,12 @@ async function route() {
   }
   const match = /^\/menu\/(\d+)$/.exec(path);
   if (match) {
-    await renderDetail(seq, Number(match[1]));
+    const id = Number(match[1]);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      if (seq === routeSeq) renderError('ページが見つかりませんでした。');
+      return;
+    }
+    await renderDetail(seq, id);
     return;
   }
   if (seq === routeSeq) renderError('ページが見つかりませんでした。');
@@ -211,7 +220,7 @@ async function renderHome(seq) {
     return;
   }
   if (seq !== routeSeq) return;
-  const menus = data.menus || [];
+  const menus = Array.isArray(data.menus) ? data.menus.filter((m) => m && typeof m === 'object') : [];
 
   const hero = h('section', { class: 'hero' },
     h('p', { class: 'hero-kicker' }, 'MEAL PLANNER'),
@@ -501,6 +510,7 @@ async function renderNew(seq) {
 
 async function handleParse({ btn, statusEl, pasteArea }) {
   if (importBusy) return;
+  const seq = routeSeq;
   const text = pasteArea.value.trim();
   if (!text) {
     setStatus(statusEl, 'error', 'ChatGPTの返答を貼り付けてください。');
@@ -512,6 +522,11 @@ async function handleParse({ btn, statusEl, pasteArea }) {
   setStatus(statusEl, 'info', '返答を読み取っています…', true);
   try {
     const res = await api('/api/parse', { method: 'POST', body: { text } });
+    if (seq !== routeSeq) return;
+    if (!res.plan || !Array.isArray(res.plan.days)) {
+      setStatus(statusEl, 'error', '献立データを読み取れませんでした。');
+      return;
+    }
     previewState = {
       plan: res.plan,
       warnings: res.warnings || [],
@@ -531,11 +546,17 @@ async function handleParse({ btn, statusEl, pasteArea }) {
 
 async function handleGenerate({ btn, statusEl }) {
   if (importBusy) return;
+  const seq = routeSeq;
   importBusy = true;
   setBtnBusy(btn, true, '生成中…', 'OpenAI APIで直接生成');
   setStatus(statusEl, 'info', 'OpenAI APIに献立を依頼しています。少しお待ちください…', true);
   try {
     const res = await api('/api/generate', { method: 'POST', body: formPayload() });
+    if (seq !== routeSeq) return;
+    if (!res.plan || !Array.isArray(res.plan.days)) {
+      setStatus(statusEl, 'error', '献立データを読み取れませんでした。');
+      return;
+    }
     previewState = {
       plan: res.plan,
       warnings: res.warnings || [],
@@ -622,7 +643,8 @@ function renderPreview(previewArea, { scroll = false } = {}) {
 
 async function savePreview(btn, previewArea) {
   if (saveBusy || !previewState) return;
-  const title = String(previewState.plan.title ?? '').trim();
+  const state = previewState;
+  const title = String(state.plan.title ?? '').trim();
   if (!title) {
     toast('献立のタイトルを入力してください');
     document.getElementById('previewTitle')?.focus();
@@ -633,12 +655,14 @@ async function savePreview(btn, previewArea) {
   try {
     const res = await api('/api/menus', {
       method: 'POST',
-      body: { plan: previewState.plan, source: previewState.source },
+      body: { plan: state.plan, source: state.source },
     });
+    if (previewState !== state) return;
     previewState = null;
     toast('献立表を保存しました');
     location.hash = `#/menu/${res.menu.id}`;
   } catch (err) {
+    if (previewState !== state) return;
     toast(`保存できませんでした: ${err.message}`);
     setBtnBusy(btn, false, '', 'この献立を保存する');
     renderPreview(previewArea);
@@ -665,7 +689,12 @@ async function renderDetail(seq, id) {
     return;
   }
   if (seq !== routeSeq) return;
-  currentMenu = data.menu;
+  const menu = data.menu;
+  if (!menu || typeof menu !== 'object' || !Array.isArray(menu.days) || !Array.isArray(menu.shoppingItems)) {
+    renderError('献立データを読み取れませんでした。');
+    return;
+  }
+  currentMenu = menu;
   renderDetailView();
 }
 
@@ -879,22 +908,40 @@ function renderShopTab(menu) {
   return [summary, grid];
 }
 
+// 同じ項目の連続操作を直列化し、最後の希望状態だけを保存する
+const shopQueues = new Map();
+
 async function toggleShopItem(menu, item, event) {
   const checkbox = event.target;
-  const checked = checkbox.checked;
   const li = checkbox.closest('.shop-item');
-  item.checked = checked;
-  li?.classList.toggle('done', checked);
+  const desired = checkbox.checked;
+  item.checked = desired;
+  li?.classList.toggle('done', desired);
   updateShopSummary(menu);
-  try {
-    await api(`/api/menus/${menu.id}/items/${item.id}`, { method: 'PATCH', body: { checked } });
-  } catch (err) {
-    item.checked = !checked;
-    checkbox.checked = !checked;
-    li?.classList.toggle('done', !checked);
-    updateShopSummary(menu);
-    toast(`チェックを保存できませんでした: ${err.message}`);
+
+  let entry = shopQueues.get(item.id);
+  if (!entry) {
+    entry = { tail: Promise.resolve(), latest: desired };
+    shopQueues.set(item.id, entry);
   }
+  entry.latest = desired;
+  entry.tail = entry.tail.then(async () => {
+    const target = entry.latest;
+    try {
+      await api(`/api/menus/${menu.id}/items/${item.id}`, { method: 'PATCH', body: { checked: target } });
+    } catch (err) {
+      // 新しい操作が入っていたら巻き戻さない（その操作の保存結果を待つ）
+      if (entry.latest !== target) return;
+      item.checked = !target;
+      if (checkbox.isConnected) checkbox.checked = !target;
+      if (currentMenu === menu) {
+        li?.classList.toggle('done', !target);
+        updateShopSummary(menu);
+      }
+      toast(`チェックを保存できませんでした: ${err.message}`);
+    }
+  });
+  await entry.tail;
 }
 
 function updateShopSummary(menu) {
