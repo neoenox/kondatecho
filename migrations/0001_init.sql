@@ -1,0 +1,40 @@
+-- こんだて帖 初期スキーマ（lib/db.js と同じ構造）
+
+CREATE TABLE IF NOT EXISTS menus (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  start_date TEXT,
+  source TEXT NOT NULL DEFAULT 'chatgpt',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS days (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  menu_id INTEGER NOT NULL REFERENCES menus(id) ON DELETE CASCADE,
+  date TEXT,
+  day_label TEXT NOT NULL,
+  position INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS meals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  day_id INTEGER NOT NULL REFERENCES days(id) ON DELETE CASCADE,
+  type TEXT NOT NULL,
+  name TEXT NOT NULL,
+  recipe_json TEXT NOT NULL,
+  position INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS shopping_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  menu_id INTEGER NOT NULL REFERENCES menus(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  quantity TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT 'その他',
+  checked INTEGER NOT NULL DEFAULT 0,
+  position INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_days_menu ON days(menu_id);
+CREATE INDEX IF NOT EXISTS idx_meals_day ON meals(day_id);
+CREATE INDEX IF NOT EXISTS idx_items_menu ON shopping_items(menu_id);

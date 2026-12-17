@@ -101,6 +101,13 @@ button, input, textarea, select {
   gap: 12px;
 }
 
+.topbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .brand {
   display: inline-flex;
   align-items: center;

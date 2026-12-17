@@ -67,6 +67,38 @@ OPENAI_MODEL=gpt-4o-mini   # 省略時 gpt-4o-mini
 
 読み取れない場合は理由を画面に表示します（空・JSONなし・`days` なし など）。
 
+## Cloudflare Workers で公開する（無料枠だけ）
+
+`worker.js` は Cloudflare Workers 版です。Workers Free・D1 無料枠・Workers Assets・Secrets だけで動き、有料の Containers や R2、Queues は使いません（ドメインも `*.workers.dev` なら不要）。
+
+```bash
+npx wrangler login                 # ブラウザで Cloudflare にログイン
+npx wrangler d1 create kondatecho  # 出力の database_id を wrangler.jsonc に貼る
+npx wrangler d1 migrations apply kondatecho --remote
+npx wrangler secret put SIGNUP_CODE    # 推奨（新規登録に招待コードを必須にする）
+npx wrangler secret put OPENAI_API_KEY # 任意（API生成を使う場合）
+npx wrangler deploy
+```
+
+デプロイ後に表示される `https://kondatecho.<subdomain>.workers.dev` を開くとログイン画面になります。「新規登録」からアカウントを作成してください（`SIGNUP_CODE` を設定した場合は招待コードが必要）。献立はアカウントごとに分離され、最初に作ったアカウントが導入前の献立を引き継ぎます。パスワードは PBKDF2-SHA256 でハッシュ化して D1 に保存します。
+
+Cloudflare Access（メールのワンタイム PIN など）を使うこともできますが、無料プランでも支払い方法の登録が必要です。
+
+貼り付け方式だけを使う場合、`OPENAI_API_KEY` の Secret は不要です（「OpenAI APIで直接生成」ボタンが無効のままになり、OpenAI への課金も発生しません）。
+
+ローカルで Workers 版を動かす場合:
+
+```bash
+cp .dev.vars.example .dev.vars   # 必要なら値を編集
+npm run worker:migrate          # ローカルの D1 にスキーマを作る
+npm run worker:dev              # http://localhost:8787
+```
+
+- データは D1 に保存されます。`data/app.db`（Node 版）とは別物です。
+- アカウント機能は Workers 版のみです（Node 版はローカルの単一ユーザー扱い）。
+- `SIGNUP_CODE` 未設定だと誰でもアカウントを作れるので、公開時は設定してください。
+- OpenAI API の利用料は従来どおり OpenAI 側に発生します（Cloudflare 側は無料枠内で運用可能）。
+
 ## 開発・テスト
 
 ```bash
@@ -109,4 +141,6 @@ data/app.db         保存データ（初回起動時に自動作成・.gitignor
 ## メモ
 
 - サーバーは `127.0.0.1` のみにバインドするので、同じPC以外からはアクセスできません。
+- Host は `localhost` / `127.0.0.1` / `::1` だけを受け付け、クロスサイトからの API 呼び出しは拒否します（DNS rebinding・CSRF 対策）。
+- OpenAI API での生成は同時 2 件までです（同時実行制限）。
 - 献立削除は確認ダイアログのうえ、献立・料理・買い物リストのチェックをまとめて削除します。元に戻せないので注意してください。

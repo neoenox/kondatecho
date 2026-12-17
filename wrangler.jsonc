@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "kondatecho",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-16",
+  // 静的ファイル（public/）は Workers Assets が配信する（無料・追加ストレージ不要）
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    // 認証ゲートを全リクエストに効かせるため、Worker を先に実行する
+    "run_worker_first": true
+  },
+  // D1 は無料枠あり。database_id は `npx wrangler d1 create kondatecho` の出力
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "kondatecho",
+      "database_id": "081d821c-d083-4cd7-83e8-422f8fea53aa",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}
