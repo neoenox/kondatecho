@@ -10,7 +10,7 @@ const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_FORM_BYTES = 64 * 1024;
 const SESSION_COOKIE = 'kondatecho_session';
 const SESSION_MAX_AGE = SESSION_DAYS * 24 * 60 * 60;
-// 最後にログインしたユーザー名（秘密ではないのでログアウト後も1年間保持し、ログイン画面で自動入力する）
+// 最後にログインしたメールアドレス（秘密ではないのでログアウト後も1年間保持し、ログイン画面で自動入力する）
 const LAST_USERNAME_COOKIE = 'kondatecho_last_username';
 const LAST_USERNAME_MAX_AGE = 365 * 24 * 60 * 60;
 
@@ -281,8 +281,8 @@ function authPage({
     ${error ? `<div class="error" role="alert"><span class="error-mark" aria-hidden="true">!</span><span>${escapeHtml(error)}</span></div>` : ''}
     <form method="post" action="${escapeHtml(action)}" autocomplete="on">
       <div class="field">
-        <label for="username">ユーザー名</label>
-        <input id="username" name="username" type="text" value="${escapeHtml(username)}" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="next" required autofocus>
+        <label for="username">メールアドレス</label>
+        <input id="username" name="username" type="email" value="${escapeHtml(username)}" autocomplete="${isLogin ? 'username' : 'email'}" inputmode="email" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="next" required autofocus>
         ${usernameHint ? `<p class="field-hint">${escapeHtml(usernameHint)}</p>` : ''}
       </div>
       <div class="field">
@@ -295,7 +295,7 @@ function authPage({
       </div>
       <button class="submit" type="submit">${escapeHtml(submitLabel)}</button>
     </form>
-    ${forgotNote ? '<p class="forgot"><strong>パスワードを忘れた場合:</strong> このアプリはメールアドレスを使っていないため、パスワードの再発行はできません。新しいアカウントを作るか、アプリの管理者に相談してください。</p>' : ''}
+    ${forgotNote ? '<p class="forgot"><strong>パスワードを忘れた場合:</strong> このアプリはメールを送れないため、パスワードの再発行はできません。アプリの管理者に相談してください。</p>' : ''}
     <p class="footer">${footer}</p>
   </section>
 </main>
@@ -326,11 +326,12 @@ function authPage({
 function loginPage({ error = '', username = '' } = {}) {
   return authPage({
     title: 'こんだて帖にログイン',
-    lead: 'ユーザー名とパスワードを入れてログインしてください。ログインすると、保存した献立表を開けます。',
+    lead: 'メールアドレスとパスワードを入れてログインしてください。ログインすると、保存した献立表を開けます。',
     action: '/login',
     submitLabel: 'ログイン',
     error,
     username,
+    usernameHint: '以前にユーザー名で登録した場合は、そのユーザー名でもログインできます。',
     passwordHint: '8文字以上',
     forgotNote: true,
     footer: 'アカウントをお持ちでない方は <a href="/signup">新規登録</a>',
@@ -340,42 +341,48 @@ function loginPage({ error = '', username = '' } = {}) {
 function signupPage({ error = '', username = '' } = {}) {
   return authPage({
     title: 'アカウントを作成',
-    lead: 'ユーザー名とパスワードを決めてください。作成すると、そのままログインします。',
+    lead: 'メールアドレスとパスワードを決めてください。作成すると、そのままログインします。',
     action: '/signup',
     submitLabel: '登録する',
     error,
     username,
-    usernameHint: '3〜32文字の英数字・_・-（例: hanako_1）',
+    usernameHint: 'ログインに使うメールアドレス（例: hanako@example.com）',
     passwordHint: '8文字以上で入力してください（200文字まで）',
     footer: 'すでにアカウントをお持ちの方は <a href="/login">ログイン</a>',
   });
 }
 
+const EMAIL_PATTERN = /^[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/;
+
+function normalizeIdentifier(value) {
+  return String(value ?? '').trim().toLowerCase();
+}
+
 async function handleSignup(request, env, url) {
   const form = await readForm(request);
-  const username = String(form.get('username') ?? '').trim();
+  const email = normalizeIdentifier(form.get('username'));
   const password = String(form.get('password') ?? '');
-  if (!/^[A-Za-z0-9_-]{3,32}$/.test(username)) {
-    return signupPage({ error: 'ユーザー名は3〜32文字の英数字・_・-で入力してください。', username });
+  if (!EMAIL_PATTERN.test(email)) {
+    return signupPage({ error: 'メールアドレスの形式で入力してください（例: hanako@example.com）。', username: email });
   }
   if (password.length < 8 || password.length > 200) {
-    return signupPage({ error: 'パスワードは8〜200文字で入力してください。', username });
+    return signupPage({ error: 'パスワードは8〜200文字で入力してください。', username: email });
   }
-  const result = await createAccount(env.DB, username, password);
-  if (result.error) return signupPage({ error: result.error, username });
+  const result = await createAccount(env.DB, email, password);
+  if (result.error) return signupPage({ error: result.error, username: email });
   const token = await createSession(env.DB, result.user.id);
   return redirect('/', {}, [sessionCookie(token, url), lastUsernameCookie(result.user.username, url)]);
 }
 
 async function handleLogin(request, env, url) {
   const form = await readForm(request);
-  const username = String(form.get('username') ?? '').trim();
+  const identifier = normalizeIdentifier(form.get('username'));
   const password = String(form.get('password') ?? '');
-  const user = await verifyLogin(env.DB, username, password);
+  const user = await verifyLogin(env.DB, identifier, password);
   if (!user) {
     return loginPage({
-      error: 'ユーザー名またはパスワードが違います。ユーザー名とパスワードを確認して、もう一度入力してください。',
-      username,
+      error: 'メールアドレスまたはパスワードが違います。メールアドレスとパスワードを確認して、もう一度入力してください。',
+      username: identifier,
     });
   }
   const token = await createSession(env.DB, user.id);
@@ -385,7 +392,7 @@ async function handleLogin(request, env, url) {
 async function handleLogout(request, env, url) {
   const token = getCookie(request, SESSION_COOKIE);
   await deleteSession(env.DB, token);
-  // 最後にログインしたユーザー名の Cookie は、次回の入力の手間を減らすため消さない
+  // 最後にログインしたメールアドレスの Cookie は、次回の入力の手間を減らすため消さない
   return redirect('/login', {}, [clearSessionCookie(url)]);
 }
 

@@ -121,8 +121,11 @@ test('worker: ログイン画面は自動フォーカス・パスワード表示
   assert.equal(res.status, 200);
   const html = await res.text();
   assert.match(html, /action="\/login"/);
+  assert.match(html, /type="email"/);
+  assert.match(html, /inputmode="email"/);
   assert.match(html, /autocomplete="username"/);
   assert.match(html, /autocomplete="current-password"/);
+  assert.match(html, /メールアドレス/);
   assert.match(html, /autofocus/);
   assert.match(html, /enterkeyhint="done"/);
   assert.match(html, /id="toggle-password"/);
@@ -132,10 +135,14 @@ test('worker: ログイン画面は自動フォーカス・パスワード表示
   assert.match(html, /href="\/signup"/);
 });
 
-test('worker: 新規登録画面は new-password を出し、招待コード欄は出さない', async () => {
+test('worker: 新規登録画面はメールアドレス欄と new-password を出し、招待コード欄は出さない', async () => {
   const res = await worker.fetch(new Request('https://kondatecho.example/signup'), { SIGNUP_CODE: 'secret' });
   assert.equal(res.status, 200);
   const html = await res.text();
+  assert.match(html, /type="email"/);
+  assert.match(html, /inputmode="email"/);
+  assert.match(html, /autocomplete="email"/);
+  assert.match(html, /メールアドレス/);
   assert.match(html, /autocomplete="new-password"/);
   assert.match(html, /autofocus/);
   assert.doesNotMatch(html, /id="code"/);
@@ -143,41 +150,80 @@ test('worker: 新規登録画面は new-password を出し、招待コード欄�
   assert.doesNotMatch(html, /autocomplete="current-password"/);
 });
 
-test('worker: 招待コードなしで新規登録でき、SIGNUP_CODE が設定されていても要求しない', async () => {
+test('worker: メールアドレスで新規登録でき、正規化して保存し招待コードは要求しない', async () => {
   const db = makeFakeD1();
   const res = await worker.fetch(
-    postForm('/signup', { username: 'hanako_1', password: 'correct horse' }),
+    postForm('/signup', { username: '  Hanako@Example.com ', password: 'correct horse' }),
     { DB: db, SIGNUP_CODE: 'secret' },
   );
   assert.equal(res.status, 302);
   assert.equal(res.headers.get('location'), '/');
   assert.equal(db.users.length, 1);
-  assert.equal(db.users[0].username, 'hanako_1');
+  assert.equal(db.users[0].username, 'hanako@example.com');
   const cookies = res.headers.getSetCookie();
   assert.ok(cookies.some((c) => c.startsWith('kondatecho_session=')));
-  assert.ok(cookies.some((c) => c.startsWith('kondatecho_last_username=hanako_1')));
+  assert.ok(cookies.some((c) => c.startsWith('kondatecho_last_username=hanako%40example.com')));
 });
 
-test('worker: 前回のユーザー名を Cookie から自動入力し、失敗時は見やすくエラーを出す', async () => {
+test('worker: メール形式でないと新規登録できない', async () => {
+  const db = makeFakeD1();
+  for (const bad of ['hanako_1', 'hanako@', '@example.com', 'hanako@example', 'hanako @example.com']) {
+    const res = await worker.fetch(postForm('/signup', { username: bad, password: 'correct horse' }), { DB: db });
+    assert.equal(res.status, 400, bad);
+    const html = await res.text();
+    assert.match(html, /メールアドレスの形式で入力してください/);
+  }
+  assert.equal(db.users.length, 0);
+});
+
+test('worker: 大文字小文字が違うメールアドレスでもログインできる', async () => {
+  const db = makeFakeD1();
+  const signup = await worker.fetch(
+    postForm('/signup', { username: 'Hanako@Example.com', password: 'correct horse' }),
+    { DB: db },
+  );
+  assert.equal(signup.status, 302);
+  const res = await worker.fetch(
+    postForm('/login', { username: '  HANAKO@example.COM ', password: 'correct horse' }),
+    { DB: db },
+  );
+  assert.equal(res.status, 302);
+  assert.equal(res.headers.get('location'), '/');
+});
+
+test('worker: 以前のユーザー名でもログインできる', async () => {
+  const db = makeFakeD1([await makeUser(1, 'hanako_1', 'correct horse')]);
+  const res = await worker.fetch(
+    postForm('/login', { username: 'hanako_1', password: 'correct horse' }),
+    { DB: db },
+  );
+  assert.equal(res.status, 302);
+  assert.equal(res.headers.get('location'), '/');
+});
+
+test('worker: 前回のメールアドレスを Cookie から自動入力し、失敗時は見やすくエラーを出す', async () => {
   const getRes = await worker.fetch(
-    new Request('https://kondatecho.example/login', { headers: { cookie: 'kondatecho_last_username=hanako_1' } }),
+    new Request('https://kondatecho.example/login', { headers: { cookie: 'kondatecho_last_username=hanako%40example.com' } }),
     {},
   );
-  assert.match(await getRes.text(), /value="hanako_1"/);
+  assert.match(await getRes.text(), /value="hanako@example.com"/);
 
   const db = makeFakeD1();
   const res = await worker.fetch(postForm('/login', { username: '<b>', password: 'wrongpass' }), { DB: db });
   assert.equal(res.status, 400);
   const html = await res.text();
   assert.match(html, /role="alert"/);
-  assert.match(html, /ユーザー名またはパスワードが違います/);
+  assert.match(html, /メールアドレスまたはパスワードが違います/);
   assert.match(html, /value="&lt;b&gt;"/);
   assert.equal(res.headers.getSetCookie().length, 0);
 });
 
-test('worker: ログイン成功で90日のセッションと1年間保持するユーザー名 Cookie を発行する', async () => {
-  const db = makeFakeD1([await makeUser(1, 'hanako_1', 'correct horse')]);
-  const res = await worker.fetch(postForm('/login', { username: 'hanako_1', password: 'correct horse' }), { DB: db });
+test('worker: ログイン成功で90日のセッションと1年間保持するメールアドレス Cookie を発行する', async () => {
+  const db = makeFakeD1([await makeUser(1, 'hanako@example.com', 'correct horse')]);
+  const res = await worker.fetch(
+    postForm('/login', { username: 'Hanako@Example.com', password: 'correct horse' }),
+    { DB: db },
+  );
   assert.equal(res.status, 302);
   assert.equal(res.headers.get('location'), '/');
   const cookies = res.headers.getSetCookie();
@@ -187,7 +233,7 @@ test('worker: ログイン成功で90日のセッションと1年間保持する
   assert.match(sessionCookie, /HttpOnly/);
   assert.match(sessionCookie, new RegExp(`Max-Age=${SESSION_DAYS * 24 * 60 * 60}`));
   assert.ok(usernameCookie);
-  assert.match(usernameCookie, /kondatecho_last_username=hanako_1/);
+  assert.match(usernameCookie, /kondatecho_last_username=hanako%40example.com/);
   assert.match(usernameCookie, new RegExp(`Max-Age=${365 * 24 * 60 * 60}`));
   assert.doesNotMatch(usernameCookie, /HttpOnly/);
   const stored = [...db.sessions.values()][0];
@@ -195,7 +241,7 @@ test('worker: ログイン成功で90日のセッションと1年間保持する
   assert.ok(days > SESSION_DAYS - 0.1 && days <= SESSION_DAYS + 0.01);
 });
 
-test('worker: ログアウトしても最後のユーザー名 Cookie は残す', async () => {
+test('worker: ログアウトしても最後のメールアドレス Cookie は残す', async () => {
   const res = await worker.fetch(new Request('https://kondatecho.example/logout'), { DB: makeFakeD1() });
   assert.equal(res.status, 302);
   assert.equal(res.headers.get('location'), '/login');
