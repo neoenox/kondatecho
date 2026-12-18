@@ -132,15 +132,30 @@ test('worker: ログイン画面は自動フォーカス・パスワード表示
   assert.match(html, /href="\/signup"/);
 });
 
-test('worker: 新規登録画面は new-password と招待コード欄を出し分ける', async () => {
+test('worker: 新規登録画面は new-password を出し、招待コード欄は出さない', async () => {
   const res = await worker.fetch(new Request('https://kondatecho.example/signup'), { SIGNUP_CODE: 'secret' });
   assert.equal(res.status, 200);
   const html = await res.text();
   assert.match(html, /autocomplete="new-password"/);
   assert.match(html, /autofocus/);
-  assert.match(html, /id="code"/);
-  assert.match(html, /招待コード/);
+  assert.doesNotMatch(html, /id="code"/);
+  assert.doesNotMatch(html, /招待コード/);
   assert.doesNotMatch(html, /autocomplete="current-password"/);
+});
+
+test('worker: 招待コードなしで新規登録でき、SIGNUP_CODE が設定されていても要求しない', async () => {
+  const db = makeFakeD1();
+  const res = await worker.fetch(
+    postForm('/signup', { username: 'hanako_1', password: 'correct horse' }),
+    { DB: db, SIGNUP_CODE: 'secret' },
+  );
+  assert.equal(res.status, 302);
+  assert.equal(res.headers.get('location'), '/');
+  assert.equal(db.users.length, 1);
+  assert.equal(db.users[0].username, 'hanako_1');
+  const cookies = res.headers.getSetCookie();
+  assert.ok(cookies.some((c) => c.startsWith('kondatecho_session=')));
+  assert.ok(cookies.some((c) => c.startsWith('kondatecho_last_username=hanako_1')));
 });
 
 test('worker: 前回のユーザー名を Cookie から自動入力し、失敗時は見やすくエラーを出す', async () => {

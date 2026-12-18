@@ -251,7 +251,6 @@ function authPage({
   error = '',
   username = '',
   footer = '',
-  codeField = false,
   usernameHint = '',
   passwordHint = '8文字以上',
   forgotNote = false,
@@ -294,7 +293,6 @@ function authPage({
         </div>
         <p class="field-hint" id="password-hint">${escapeHtml(passwordHint)}</p>
       </div>
-      ${codeField ? '<div class="field"><label for="code">招待コード</label><input id="code" name="code" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="done" required></div>' : ''}
       <button class="submit" type="submit">${escapeHtml(submitLabel)}</button>
     </form>
     ${forgotNote ? '<p class="forgot"><strong>パスワードを忘れた場合:</strong> このアプリはメールアドレスを使っていないため、パスワードの再発行はできません。新しいアカウントを作るか、アプリの管理者に相談してください。</p>' : ''}
@@ -339,7 +337,7 @@ function loginPage({ error = '', username = '' } = {}) {
   });
 }
 
-function signupPage({ error = '', username = '', codeField = false } = {}) {
+function signupPage({ error = '', username = '' } = {}) {
   return authPage({
     title: 'アカウントを作成',
     lead: 'ユーザー名とパスワードを決めてください。作成すると、そのままログインします。',
@@ -347,7 +345,6 @@ function signupPage({ error = '', username = '', codeField = false } = {}) {
     submitLabel: '登録する',
     error,
     username,
-    codeField,
     usernameHint: '3〜32文字の英数字・_・-（例: hanako_1）',
     passwordHint: '8文字以上で入力してください（200文字まで）',
     footer: 'すでにアカウントをお持ちの方は <a href="/login">ログイン</a>',
@@ -358,18 +355,14 @@ async function handleSignup(request, env, url) {
   const form = await readForm(request);
   const username = String(form.get('username') ?? '').trim();
   const password = String(form.get('password') ?? '');
-  const codeField = Boolean(env.SIGNUP_CODE);
   if (!/^[A-Za-z0-9_-]{3,32}$/.test(username)) {
-    return signupPage({ error: 'ユーザー名は3〜32文字の英数字・_・-で入力してください。', username, codeField });
+    return signupPage({ error: 'ユーザー名は3〜32文字の英数字・_・-で入力してください。', username });
   }
   if (password.length < 8 || password.length > 200) {
-    return signupPage({ error: 'パスワードは8〜200文字で入力してください。', username, codeField });
-  }
-  if (codeField && String(form.get('code') ?? '') !== env.SIGNUP_CODE) {
-    return signupPage({ error: '招待コードが違います。', username, codeField });
+    return signupPage({ error: 'パスワードは8〜200文字で入力してください。', username });
   }
   const result = await createAccount(env.DB, username, password);
-  if (result.error) return signupPage({ error: result.error, username, codeField });
+  if (result.error) return signupPage({ error: result.error, username });
   const token = await createSession(env.DB, result.user.id);
   return redirect('/', {}, [sessionCookie(token, url), lastUsernameCookie(result.user.username, url)]);
 }
@@ -417,7 +410,7 @@ export default {
           return withSecurityHeaders(
             path === '/login'
               ? loginPage({ username: getCookie(request, LAST_USERNAME_COOKIE) })
-              : signupPage({ codeField: Boolean(env.SIGNUP_CODE) }),
+              : signupPage(),
           );
         }
         if (request.method === 'POST') {

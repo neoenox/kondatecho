@@ -76,12 +76,11 @@ OPENAI_MODEL=gpt-4o-mini   # 省略時 gpt-4o-mini
 npx wrangler login                 # ブラウザで Cloudflare にログイン
 npx wrangler d1 create kondatecho  # 出力の database_id を wrangler.jsonc に貼る
 npx wrangler d1 migrations apply kondatecho --remote
-npx wrangler secret put SIGNUP_CODE    # 推奨（新規登録に招待コードを必須にする）
 npx wrangler secret put OPENAI_API_KEY # 任意（API生成を使う場合）
 npx wrangler deploy
 ```
 
-デプロイ後に表示される `https://kondatecho.<subdomain>.workers.dev` を開くとログイン画面になります。「新規登録」からアカウントを作成してください（`SIGNUP_CODE` を設定した場合は招待コードが必要）。献立はアカウントごとに分離され、最初に作ったアカウントが導入前の献立を引き継ぎます。パスワードは PBKDF2-SHA256 でハッシュ化して D1 に保存します。
+デプロイ後に表示される `https://kondatecho.<subdomain>.workers.dev` を開くとログイン画面になります。「新規登録」からアカウントを作成してください。献立はアカウントごとに分離され、最初に作ったアカウントが導入前の献立を引き継ぎます。パスワードは PBKDF2-SHA256 でハッシュ化して D1 に保存します。
 
 ログインについて:
 
@@ -104,7 +103,6 @@ npm run worker:dev              # http://localhost:8787
 
 - データは D1 に保存されます。`data/app.db`（Node 版）とは別物です。
 - アカウント機能は Workers 版のみです（Node 版はローカルの単一ユーザー扱い）。
-- `SIGNUP_CODE` 未設定だと誰でもアカウントを作れるので、公開時は設定してください。
 - OpenAI API の利用料は従来どおり OpenAI 側に発生します（Cloudflare 側は無料枠内で運用可能）。
 
 ## 開発・テスト
