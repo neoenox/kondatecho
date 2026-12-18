@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { fromHex, hashPassword, randomHex, safeEqualHex, sha256Hex, toHex } from '../lib/auth.js';
+import { createSession, getUserBySession, SESSION_DAYS, SESSION_MS, verifyLogin } from '../lib/accounts.js';
+import worker from '../worker.js';
 
 test('auth: hex 変換とランダム値', () => {
   const hex = randomHex(16);
@@ -26,4 +28,196 @@ test('auth: safeEqualHex は長さや内容の違いを false にする', () => 
   assert.equal(safeEqualHex('abcd', 'abce'), false);
   assert.equal(safeEqualHex('abcd', 'abc'), false);
   assert.equal(safeEqualHex(null, 'abc'), false);
+});
+
+/** user / session の問い合わせだけを扱う、テスト用の小さな D1 もどき */
+function makeFakeD1(initialUsers = []) {
+  const users = initialUsers.map((u) => ({ ...u }));
+  const sessions = new Map();
+  let nextUserId = users.reduce((max, u) => Math.max(max, u.id), 0) + 1;
+  let sessionUpdates = 0;
+  return {
+    users,
+    sessions,
+    get sessionUpdates() {
+      return sessionUpdates;
+    },
+    prepare(sql) {
+      const statement = {
+        args: [],
+        bind(...args) {
+          statement.args = args;
+          return statement;
+        },
+        async first() {
+          if (sql.includes('FROM users WHERE username')) {
+            return users.find((u) => u.username === statement.args[0]) ?? null;
+          }
+          if (sql.includes('FROM sessions s JOIN users u')) {
+            const [hash, nowIso] = statement.args;
+            const session = sessions.get(hash);
+            if (!session || session.expiresAt <= nowIso) return null;
+            const user = users.find((u) => u.id === session.userId);
+            return user ? { id: user.id, username: user.username, expiresAt: session.expiresAt } : null;
+          }
+          if (sql.startsWith('SELECT COUNT(*) AS n FROM users')) return { n: users.length };
+          return null;
+        },
+        async run() {
+          if (sql.startsWith('INSERT INTO users')) {
+            const [username, passwordHash, salt, iterations, createdAt] = statement.args;
+            if (users.some((u) => u.username === username)) return Promise.reject(new Error('UNIQUE constraint failed'));
+            const id = nextUserId++;
+            users.push({ id, username, passwordHash, salt, iterations, createdAt });
+            return { meta: { last_row_id: id } };
+          }
+          if (sql.startsWith('INSERT INTO sessions')) {
+            const [tokenHash, userId, , expiresAt] = statement.args;
+            sessions.set(tokenHash, { userId, expiresAt });
+            return {};
+          }
+          if (sql.startsWith('DELETE FROM sessions WHERE expires_at <')) {
+            const cutoff = statement.args[0];
+            for (const [hash, session] of sessions) {
+              if (session.expiresAt < cutoff) sessions.delete(hash);
+            }
+            return {};
+          }
+          if (sql.startsWith('DELETE FROM sessions WHERE token_hash')) {
+            sessions.delete(statement.args[0]);
+            return {};
+          }
+          if (sql.startsWith('UPDATE sessions SET expires_at')) {
+            sessionUpdates++;
+            const [expiresAt, tokenHash] = statement.args;
+            const session = sessions.get(tokenHash);
+            if (session) session.expiresAt = expiresAt;
+            return {};
+          }
+          return {};
+        },
+      };
+      return statement;
+    },
+  };
+}
+
+async function makeUser(id, username, password) {
+  const salt = randomHex(16);
+  const passwordHash = await hashPassword(password, salt, 50000);
+  return { id, username, salt, iterations: 50000, passwordHash };
+}
+
+function postForm(path, fields) {
+  return new Request(`https://kondatecho.example${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', 'sec-fetch-site': 'same-origin' },
+    body: new URLSearchParams(fields).toString(),
+  });
+}
+
+test('worker: ログイン画面は自動フォーカス・パスワード表示切り替え・再発行不可の案内がある', async () => {
+  const res = await worker.fetch(new Request('https://kondatecho.example/login'), {});
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  assert.match(html, /action="\/login"/);
+  assert.match(html, /autocomplete="username"/);
+  assert.match(html, /autocomplete="current-password"/);
+  assert.match(html, /autofocus/);
+  assert.match(html, /enterkeyhint="done"/);
+  assert.match(html, /id="toggle-password"/);
+  assert.match(html, /表示する/);
+  assert.match(html, /#2f5d46/);
+  assert.match(html, /パスワードの再発行はできません/);
+  assert.match(html, /href="\/signup"/);
+});
+
+test('worker: 新規登録画面は new-password と招待コード欄を出し分ける', async () => {
+  const res = await worker.fetch(new Request('https://kondatecho.example/signup'), { SIGNUP_CODE: 'secret' });
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  assert.match(html, /autocomplete="new-password"/);
+  assert.match(html, /autofocus/);
+  assert.match(html, /id="code"/);
+  assert.match(html, /招待コード/);
+  assert.doesNotMatch(html, /autocomplete="current-password"/);
+});
+
+test('worker: 前回のユーザー名を Cookie から自動入力し、失敗時は見やすくエラーを出す', async () => {
+  const getRes = await worker.fetch(
+    new Request('https://kondatecho.example/login', { headers: { cookie: 'kondatecho_last_username=hanako_1' } }),
+    {},
+  );
+  assert.match(await getRes.text(), /value="hanako_1"/);
+
+  const db = makeFakeD1();
+  const res = await worker.fetch(postForm('/login', { username: '<b>', password: 'wrongpass' }), { DB: db });
+  assert.equal(res.status, 400);
+  const html = await res.text();
+  assert.match(html, /role="alert"/);
+  assert.match(html, /ユーザー名またはパスワードが違います/);
+  assert.match(html, /value="&lt;b&gt;"/);
+  assert.equal(res.headers.getSetCookie().length, 0);
+});
+
+test('worker: ログイン成功で90日のセッションと1年間保持するユーザー名 Cookie を発行する', async () => {
+  const db = makeFakeD1([await makeUser(1, 'hanako_1', 'correct horse')]);
+  const res = await worker.fetch(postForm('/login', { username: 'hanako_1', password: 'correct horse' }), { DB: db });
+  assert.equal(res.status, 302);
+  assert.equal(res.headers.get('location'), '/');
+  const cookies = res.headers.getSetCookie();
+  const sessionCookie = cookies.find((c) => c.startsWith('kondatecho_session='));
+  const usernameCookie = cookies.find((c) => c.startsWith('kondatecho_last_username='));
+  assert.ok(sessionCookie);
+  assert.match(sessionCookie, /HttpOnly/);
+  assert.match(sessionCookie, new RegExp(`Max-Age=${SESSION_DAYS * 24 * 60 * 60}`));
+  assert.ok(usernameCookie);
+  assert.match(usernameCookie, /kondatecho_last_username=hanako_1/);
+  assert.match(usernameCookie, new RegExp(`Max-Age=${365 * 24 * 60 * 60}`));
+  assert.doesNotMatch(usernameCookie, /HttpOnly/);
+  const stored = [...db.sessions.values()][0];
+  const days = (new Date(stored.expiresAt).getTime() - Date.now()) / (24 * 60 * 60 * 1000);
+  assert.ok(days > SESSION_DAYS - 0.1 && days <= SESSION_DAYS + 0.01);
+});
+
+test('worker: ログアウトしても最後のユーザー名 Cookie は残す', async () => {
+  const res = await worker.fetch(new Request('https://kondatecho.example/logout'), { DB: makeFakeD1() });
+  assert.equal(res.status, 302);
+  assert.equal(res.headers.get('location'), '/login');
+  const cookies = res.headers.getSetCookie();
+  assert.equal(cookies.length, 1);
+  assert.match(cookies[0], /^kondatecho_session=;.*Max-Age=0/);
+});
+
+test('accounts: セッションは使うたびに期限を延長し、1日以内の連続アクセスでは書き込まない', async () => {
+  assert.equal(SESSION_DAYS, 90);
+  const db = makeFakeD1([await makeUser(1, 'hanako_1', 'correct horse')]);
+  const token = await createSession(db, 1);
+  assert.equal(db.sessions.size, 1);
+
+  // 作った直後は延長しない
+  const fresh = await getUserBySession(db, token);
+  assert.equal(fresh.id, 1);
+  assert.equal(fresh.username, 'hanako_1');
+  assert.equal(fresh.renewed, false);
+  assert.equal(db.sessionUpdates, 0);
+
+  // 残りが89日を切ったら延長する
+  const nearExpiry = new Date(Date.now() + 88 * 24 * 60 * 60 * 1000).toISOString();
+  for (const session of db.sessions.values()) session.expiresAt = nearExpiry;
+  const renewed = await getUserBySession(db, token);
+  assert.equal(renewed.renewed, true);
+  assert.equal(db.sessionUpdates, 1);
+  const extended = new Date([...db.sessions.values()][0].expiresAt).getTime() - Date.now();
+  assert.ok(extended > SESSION_MS - 60 * 1000);
+
+  // 延長した直後は再び書き込まない
+  const afterRenew = await getUserBySession(db, token);
+  assert.equal(afterRenew.renewed, false);
+  assert.equal(db.sessionUpdates, 1);
+
+  // 期限切れのセッションは使えない
+  for (const session of db.sessions.values()) session.expiresAt = new Date(Date.now() - 1000).toISOString();
+  assert.equal(await getUserBySession(db, token), null);
+  assert.equal(await verifyLogin(db, 'hanako_1', 'correct horse').then((u) => u.id), 1);
 });
