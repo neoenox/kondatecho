@@ -106,6 +106,14 @@ npm run worker:dev              # http://localhost:8787
 - アカウント機能は Workers 版のみです（Node 版はローカルの単一ユーザー扱い）。
 - OpenAI API の利用料は従来どおり OpenAI 側に発生します（Cloudflare 側は無料枠内で運用可能）。
 
+### 自動デプロイ
+
+`main` ブランチに push すると、GitHub Actions（`.github/workflows/deploy.yml`）がテストを実行し、Cloudflare Workers（Worker 名 `kondatecho`）に自動デプロイします。
+
+- リポジトリの Secrets に `CLOUDFLARE_API_TOKEN` と `CLOUDFLARE_ACCOUNT_ID` の登録が必要です。
+- 本番の D1 マイグレーション（`npx wrangler d1 migrations apply kondatecho --remote`）はこのワークフローが自動で適用します。手動でデプロイする場合や、新しい環境を用意する場合は、上の手順で先に実行してください。
+- ローカルでの起動は「起動」、テストは「開発・テスト」の節を参照してください（Node.js 22.5 以上、`npm test`）。
+
 ## 開発・テスト
 
 ```bash
