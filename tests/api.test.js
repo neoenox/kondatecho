@@ -640,3 +640,135 @@ test('API: OpenAI 生成の同時実行数を制限する', async (t) => {
     [200, 200, 429],
   );
 });
+
+test('API: 保存済みの献立の1日分だけを置き換え、ほかの日と買い物リストを更新する', async (t) => {
+  const app = await startApp();
+  t.after(() => app.close());
+
+  const parsed = await app.request('/api/parse', { method: 'POST', body: { text: sampleText } });
+  const saved = await app.request('/api/menus', { method: 'POST', body: { plan: parsed.data.plan } });
+  const menu = saved.data.menu;
+  const day1Names = menu.days[0].meals.map((meal) => meal.name);
+  const day2 = menu.days[1];
+
+  // 玉ねぎのチェックを付けておく（置き換え後も同じ名前なら引き継ぐ）
+  const onion = menu.shoppingItems.find((item) => item.name === '玉ねぎ');
+  await app.request(`/api/menus/${menu.id}/items/${onion.id}`, { method: 'PATCH', body: { checked: true } });
+
+  // 1日分だけの追加プロンプト
+  const dayPrompt = await app.request('/api/prompt/day', {
+    method: 'POST',
+    body: {
+      date: '2026-12-17',
+      dayLabel: '木',
+      meals: day2.meals.map((meal) => ({ type: meal.type, name: meal.name })),
+      servings: '2',
+      extra: 'もっと子どもが食べやすい',
+    },
+  });
+  assert.equal(dayPrompt.status, 200);
+  assert.match(dayPrompt.data.prompt, /2026-12-17（木）/);
+  assert.match(dayPrompt.data.prompt, /オムライス/);
+  assert.match(dayPrompt.data.prompt, /もっと子どもが食べやすい/);
+
+  // ChatGPT の返答（meals の配列だけ）を取り込む
+  const reply = [
+    {
+      type: 'dinner',
+      name: '親子丼',
+      recipe: {
+        servings: '2人分',
+        time_minutes: 20,
+        ingredients: [
+          { name: '鶏もも肉', quantity: '200g', category: '肉・魚' },
+          { name: '玉ねぎ', quantity: '1/2個', category: '野菜・果物' },
+          { name: '卵', quantity: '3個', category: '乳製品・卵' },
+          { name: 'ご飯', quantity: '2合', category: '主食・穀物' },
+        ],
+        prep: ['玉ねぎを薄切りにする。'],
+        steps: ['鶏肉を一口大に切る。', '中火で煮る。', '卵を回し入れる。', '半熟で火を止める。'],
+        tips: ['卵は2回に分けて入れるとふんわり仕上がる。'],
+        make_ahead: '冷蔵で1日。',
+      },
+    },
+  ];
+  const parseDay = await app.request('/api/parse/day', {
+    method: 'POST',
+    body: { text: JSON.stringify(reply), date: '2026-12-17' },
+  });
+  assert.equal(parseDay.status, 200);
+  assert.equal(parseDay.data.day.date, '2026-12-17');
+  assert.equal(parseDay.data.day.dayLabel, '木');
+  assert.equal(parseDay.data.day.meals[0].name, '親子丼');
+  assert.deepEqual(parseDay.data.day.meals[0].recipe.tips, ['卵は2回に分けて入れるとふんわり仕上がる。']);
+
+  // その日だけ置き換える
+  const patch = await app.request(`/api/menus/${menu.id}/days`, { method: 'PATCH', body: { day: parseDay.data.day } });
+  assert.equal(patch.status, 200);
+  const updated = patch.data.menu;
+  assert.equal(updated.days.length, 2);
+  assert.deepEqual(updated.days[0].meals.map((meal) => meal.name), day1Names);
+  assert.deepEqual(updated.days[1].meals.map((meal) => meal.name), ['親子丼']);
+  assert.deepEqual(updated.days[1].meals[0].recipe.prep, ['玉ねぎを薄切りにする。']);
+  assert.equal(updated.days[1].meals[0].recipe.makeAhead, '冷蔵で1日。');
+
+  const byName = Object.fromEntries(updated.shoppingItems.map((item) => [item.name, item]));
+  assert.ok(byName['鶏もも肉'], '新しい材料が買い物リストに入る');
+  assert.equal(byName['玉ねぎ'].checked, true, '同じ材料のチェックは引き継ぐ');
+  assert.ok(!byName['味噌'], '置き換えで使わなくなった材料は消える');
+  assert.ok(!byName['ケチャップ']);
+  assert.ok(!byName['鮭']);
+
+  // 再読み込みしても置き換えた内容が残る
+  const reloaded = await app.request(`/api/menus/${menu.id}`);
+  assert.equal(reloaded.status, 200);
+  assert.deepEqual(reloaded.data.menu.days[1].meals.map((meal) => meal.name), ['親子丼']);
+  assert.equal(reloaded.data.menu.days.length, 2);
+
+  // 異常系
+  const badBody = await app.request(`/api/menus/${menu.id}/days`, {
+    method: 'PATCH',
+    body: { day: { date: '2026-12-17' } },
+  });
+  assert.equal(badBody.status, 400);
+  const badDate = await app.request(`/api/menus/${menu.id}/days`, {
+    method: 'PATCH',
+    body: { day: { date: '2026-13-40', meals: reply } },
+  });
+  assert.equal(badDate.status, 400);
+  const missingDay = await app.request(`/api/menus/${menu.id}/days`, {
+    method: 'PATCH',
+    body: { day: { date: '2026-12-25', meals: reply } },
+  });
+  assert.equal(missingDay.status, 404);
+  const missingMenu = await app.request('/api/menus/99999/days', {
+    method: 'PATCH',
+    body: { day: parseDay.data.day },
+  });
+  assert.equal(missingMenu.status, 404);
+});
+
+test('API: 1日分の取り込みは、取り込めない返答に理由を返す', async (t) => {
+  const app = await startApp();
+  t.after(() => app.close());
+
+  const noJson = await app.request('/api/parse/day', {
+    method: 'POST',
+    body: { text: 'すみません、作れませんでした。', date: '2026-12-17' },
+  });
+  assert.equal(noJson.status, 400);
+  assert.ok(noJson.data.error);
+
+  const empty = await app.request('/api/parse/day', { method: 'POST', body: { text: '  ' } });
+  assert.equal(empty.status, 400);
+
+  const otherDay = await app.request('/api/parse/day', {
+    method: 'POST',
+    body: {
+      text: JSON.stringify({ days: [{ date: '2026-12-18', meals: [{ type: 'dinner', name: 'カレー' }] }] }),
+      date: '2026-12-17',
+    },
+  });
+  assert.equal(otherDay.status, 400);
+  assert.match(otherDay.data.error, /2026-12-17/);
+});

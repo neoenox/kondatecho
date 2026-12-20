@@ -1842,3 +1842,117 @@ button.meal-btn:hover .meal-arrow {
     scroll-behavior: auto !important;
   }
 }
+
+/* ---------- 1日だけ ChatGPT で修正 ---------- */
+
+.day-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.day-fix-btn {
+  min-height: 30px;
+  padding: 4px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--green);
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.day-fix-btn:hover {
+  background: var(--green-soft);
+  border-color: var(--green);
+}
+
+.dialog-head-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.day-fix-open {
+  white-space: nowrap;
+}
+
+.day-fix-extra {
+  display: block;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: #fffefb;
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.92rem;
+  line-height: 1.7;
+  resize: vertical;
+}
+
+.day-fix-extra:focus {
+  outline: none;
+  border-color: var(--green);
+  box-shadow: 0 0 0 3px rgba(47, 93, 70, 0.16);
+}
+
+.tips-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.9rem;
+  line-height: 1.8;
+}
+
+.tips-list li {
+  position: relative;
+  padding-left: 18px;
+}
+
+.tips-list li::before {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 0.72em;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--gold);
+}
+
+.prep-list li::before {
+  background: var(--green);
+}
+
+.make-ahead {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #f7f3ea;
+  font-size: 0.9rem;
+  line-height: 1.8;
+}
+
+@media (max-width: 560px) {
+  .day-head {
+    flex-wrap: wrap;
+  }
+
+  .day-head-actions {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .dialog-head-actions {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+}
