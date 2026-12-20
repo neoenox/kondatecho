@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { aggregateShopping, parseQuantity } from '../lib/aggregate.js';
-import { normalizePlan, parseChatGPTResponse, PlanParseError } from '../lib/parser.js';
+import { normalizePlan, parseChatGPTResponse, parseDayResponse, PlanParseError } from '../lib/parser.js';
 import { normalizeMealSelection } from '../lib/meta.js';
-import { buildPrompt } from '../lib/prompt.js';
+import { buildDayPrompt, buildPrompt } from '../lib/prompt.js';
 
 const samplePlan = {
   title: '年末の献立',
@@ -392,4 +392,152 @@ test('parseChatGPTResponse: 巨大テキストと深いラッパーで落ちな�
   let nested = '{"days":[{"meals":[]}]}';
   for (let i = 0; i < 30; i++) nested = `{"plan":${nested}}`;
   assert.throws(() => parseChatGPTResponse(nested), PlanParseError);
+});
+
+test('buildPrompt: レシピを詳しくするルール（4〜8手順・コツ・作り置き・下ごしらえ）を含む', () => {
+  const prompt = buildPrompt({ startDate: '2026-12-16', days: 2 });
+  assert.match(prompt, /recipe\.steps は 4〜8 個程度/);
+  assert.match(prompt, /切り方/);
+  assert.match(prompt, /火加減/);
+  assert.match(prompt, /火が通ったかの見分け方/);
+  assert.match(prompt, /recipe\.tips/);
+  assert.match(prompt, /recipe\.prep/);
+  assert.match(prompt, /recipe\.make_ahead/);
+  assert.match(prompt, /"tips":/);
+  assert.match(prompt, /"prep":/);
+  assert.match(prompt, /"make_ahead":/);
+});
+
+test('parseChatGPTResponse: recipe の tips・prep・make_ahead を読み取る', () => {
+  const raw = {
+    days: [
+      {
+        date: '2026-12-16',
+        day_label: '水',
+        meals: [
+          {
+            type: 'dinner',
+            name: '肉じゃが',
+            recipe: {
+              servings: '2人分',
+              time_minutes: 40,
+              ingredients: [{ name: 'じゃがいも', quantity: '3個', category: '野菜・果物' }],
+              prep: ['じゃがいもは一口大に切る。'],
+              steps: ['中火で炒める。', '弱火で15分煮る。', '竹串が通れば完成。', '火を止めて味をなじませる。'],
+              tips: ['煮崩れ防止にじゃがいもは面取りする。', '甘めがよければ砂糖を足す。'],
+              make_ahead: '冷蔵で2日。食べる前に温め直す。',
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const { plan } = parseChatGPTResponse(JSON.stringify(raw));
+  const recipe = plan.days[0].meals[0].recipe;
+  assert.deepEqual(recipe.prep, ['じゃがいもは一口大に切る。']);
+  assert.equal(recipe.steps.length, 4);
+  assert.deepEqual(recipe.tips, ['煮崩れ防止にじゃがいもは面取りする。', '甘めがよければ砂糖を足す。']);
+  assert.equal(recipe.makeAhead, '冷蔵で2日。食べる前に温め直す。');
+});
+
+test('parseChatGPTResponse: tips のない古い形式でも空の配列で表示できる（後方互換）', () => {
+  const { plan } = parseChatGPTResponse(JSON.stringify(samplePlan));
+  const recipe = plan.days[0].meals[0].recipe;
+  assert.deepEqual(recipe.tips, []);
+  assert.deepEqual(recipe.prep, []);
+  assert.equal(recipe.makeAhead, '');
+  // 保存済みのデータ（tips なし）を再検証しても同じ形のまま
+  const again = normalizePlan(plan);
+  assert.deepEqual(again.plan, plan);
+});
+
+test('buildDayPrompt: 対象の日・今の料理・人数・希望と、1日だけ直す指示を含む', () => {
+  const prompt = buildDayPrompt({
+    date: '2026-12-17',
+    meals: [
+      { type: 'breakfast', name: 'おにぎりと味噌汁' },
+      { type: 'dinner', name: '鮭の塩焼き定食' },
+    ],
+    servings: '3',
+    notes: '和食中心',
+    extra: 'もっと子どもが食べやすい',
+  });
+  assert.match(prompt, /2026-12-17（木）/);
+  assert.match(prompt, /この日だけ/);
+  assert.match(prompt, /朝食: おにぎりと味噌汁/);
+  assert.match(prompt, /夕食: 鮭の塩焼き定食/);
+  assert.match(prompt, /3人分/);
+  assert.match(prompt, /和食中心/);
+  assert.match(prompt, /もっと子どもが食べやすい/);
+  assert.match(prompt, /"date": "2026-12-17"/);
+  assert.match(prompt, /"day_label": "木"/);
+  assert.match(prompt, /days はこの1日だけの配列/);
+  assert.match(prompt, /recipe\.tips/);
+  assert.doesNotMatch(prompt, /朝食・昼食・夕食（1日 3 食）/);
+});
+
+test('buildDayPrompt: 希望が空でも既定の文面を入れて壊れない', () => {
+  const prompt = buildDayPrompt({ date: '2026-12-17', meals: [{ type: 'dinner', name: 'カレー' }] });
+  assert.match(prompt, /この日の追加の希望: 特になし/);
+  assert.match(prompt, /2人分/);
+});
+
+test('parseDayResponse: meals の配列だけ・day 1つ・days 形式のどれでも1日分を読み取る', () => {
+  const day = {
+    date: '2026-12-17',
+    day_label: '木',
+    meals: [
+      {
+        type: 'dinner',
+        name: '親子丼',
+        recipe: {
+          servings: '2人分',
+          ingredients: [{ name: '鶏もも肉', quantity: '200g', category: '肉・魚' }],
+          steps: ['鶏肉を切る。', '中火で煮る。', '卵を回し入れる。', '半熟で火を止める。'],
+          tips: ['卵は2回に分けて入れるとふんわり仕上がる。'],
+        },
+      },
+    ],
+  };
+
+  // meals の配列だけ
+  const mealsOnly = parseDayResponse(JSON.stringify(day.meals), { date: '2026-12-17' });
+  assert.equal(mealsOnly.day.date, '2026-12-17');
+  assert.equal(mealsOnly.day.dayLabel, '木');
+  assert.equal(mealsOnly.day.meals.length, 1);
+  assert.equal(mealsOnly.day.meals[0].name, '親子丼');
+  assert.deepEqual(mealsOnly.day.meals[0].recipe.tips, ['卵は2回に分けて入れるとふんわり仕上がる。']);
+
+  // day 1つ
+  const oneDay = parseDayResponse(JSON.stringify({ day }), { date: '2026-12-17' });
+  assert.equal(oneDay.day.meals[0].name, '親子丼');
+
+  // 新しい献立と同じ days 形式（1日分）
+  const daysOne = parseDayResponse(`\`\`\`json\n${JSON.stringify({ days: [day] })}\n\`\`\``, { date: '2026-12-17' });
+  assert.equal(daysOne.day.meals[0].name, '親子丼');
+
+  // 複数日なら対象の日だけを使う
+  const multi = parseDayResponse(
+    JSON.stringify({
+      days: [
+        day,
+        { date: '2026-12-18', day_label: '金', meals: [{ type: 'dinner', name: 'カレー' }] },
+      ],
+    }),
+    { date: '2026-12-18' },
+  );
+  assert.equal(multi.day.date, '2026-12-18');
+  assert.equal(multi.day.meals[0].name, 'カレー');
+});
+
+test('parseDayResponse: 対象の日付がない・JSONなしは PlanParseError', () => {
+  assert.throws(() => parseDayResponse('JSONなし', { date: '2026-12-17' }), PlanParseError);
+  assert.throws(
+    () =>
+      parseDayResponse(
+        JSON.stringify({ days: [{ date: '2026-12-18', meals: [{ type: 'dinner', name: 'カレー' }] }] }),
+        { date: '2026-12-17' },
+      ),
+    /2026-12-17/,
+  );
 });
