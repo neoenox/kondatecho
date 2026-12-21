@@ -243,7 +243,7 @@ async function handleFeedbackPost(request, env, url, user) {
 
 function lastUsernameCookie(username, url) {
   const secure = url.protocol === 'https:' ? ' Secure;' : '';
-  return `${LAST_USERNAME_COOKIE}=${encodeURIComponent(username)};${secure} SameSite=Lax; Path=/; Max-Age=${LAST_USERNAME_MAX_AGE}`;
+  return `${LAST_USERNAME_COOKIE}=${encodeURIComponent(username)}; HttpOnly;${secure} SameSite=Lax; Path=/; Max-Age=${LAST_USERNAME_MAX_AGE}`;
 }
 
 // ---------- ログイン・新規登録の画面 ----------
