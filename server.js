@@ -20,11 +20,12 @@ import {
   updateMenuDay,
 } from './lib/db.js';
 import {
+  buildFeedbackValues,
   createFeedbackLimiter,
-  normalizeFeedbackInput,
+  pageParamFromUrl,
   renderAdminFeedbackPage,
   renderFeedbackPage,
-  renderThanksPage,
+  submitFeedbackForm,
 } from './lib/feedback.js';
 import { PlanParseError } from './lib/parser.js';
 import { PAGE_STYLE } from './worker.js';
@@ -220,45 +221,26 @@ export function createApp({
 
     if (path === '/feedback') {
       if (req.method === 'GET' || req.method === 'HEAD') {
-        const page = String(url.searchParams.get('page') ?? '').slice(0, 300);
+        const page = pageParamFromUrl(url);
         sendHtml(res, 200, renderFeedbackPage({ style: PAGE_STYLE, page }));
         return;
       }
       if (req.method === 'POST') {
         verifyStateChangeFetch(req);
         const form = await readForm(req);
-        const raw = {
-          kind: form.get('kind'),
-          body: form.get('body'),
-          name: form.get('name'),
-          contact: form.get('contact'),
-          page: form.get('page') || url.searchParams.get('page') || String(req.headers.referer ?? ''),
-        };
-        let feedback;
-        try {
-          feedback = normalizeFeedbackInput(raw);
-        } catch (err) {
-          if (err instanceof HttpError) {
-            sendHtml(res, err.status, renderFeedbackPage({ style: PAGE_STYLE, error: err.message, values: raw, page: raw.page }));
-            return;
-          }
-          throw err;
-        }
-        if (!localFeedbackLimiter.hit('local')) {
-          sendHtml(
-            res,
-            429,
-            renderFeedbackPage({
-              style: PAGE_STYLE,
-              error: '短い間に何度も送信できません。少し待ってから、もう一度お試しください。',
-              values: raw,
-              page: raw.page,
-            }),
-          );
-          return;
-        }
-        createFeedback(sqlite, feedback, null);
-        sendHtml(res, 200, renderThanksPage({ style: PAGE_STYLE }));
+        const values = buildFeedbackValues(form, url, req.headers.referer);
+        const result = await submitFeedbackForm({
+          values,
+          userId: null,
+          limiter: localFeedbackLimiter,
+          saveFeedback: async (feedback) => {
+            createFeedback(sqlite, feedback, null);
+          },
+          style: PAGE_STYLE,
+          getVisitorId: () => null,
+          newVisitorCookie: () => null,
+        });
+        sendHtml(res, result.status, result.html);
         return;
       }
       res.writeHead(405, { Allow: 'GET, HEAD, POST', 'Content-Type': 'text/plain; charset=utf-8' });
