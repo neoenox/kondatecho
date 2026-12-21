@@ -960,6 +960,8 @@ function renderDetailView() {
 }
 
 function printMenu(menu) {
+  // 前回の印刷ビューが残っていれば取り除く
+  document.querySelectorAll('.print-view').forEach((el) => el.remove());
   const printRoot = document.createElement('div');
   printRoot.className = 'print-view';
 
@@ -1074,7 +1076,6 @@ function printMenu(menu) {
   window.addEventListener('afterprint', cleanup);
   window.focus();
   setTimeout(() => window.print(), 50);
-  setTimeout(cleanup, 2000);
 }
 
 function renderMealsTab(menu) {
