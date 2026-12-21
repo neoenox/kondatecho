@@ -183,11 +183,20 @@ function fallbackCopy(text) {
 
 // ---------- ルーティング ----------
 
+function updateFeedbackLink(path) {
+  const el = document.getElementById('feedbackLink');
+  if (!el) return;
+  const labels = { '/': '献立一覧', '/new': '新しい献立' };
+  const label = labels[path] || (/^\/menu\/\d+$/.test(path) ? '献立の詳細' : path);
+  el.href = `/feedback?page=${encodeURIComponent(`こんだて帖: ${label}`)}`;
+}
+
 async function route() {
   const seq = ++routeSeq;
   window.scrollTo(0, 0);
   const hash = location.hash.replace(/^#/, '');
   const path = hash || '/';
+  updateFeedbackLink(path);
   if (path === '/' || path === '') {
     await renderHome(seq);
     return;
@@ -679,10 +688,9 @@ async function renderNew(seq) {
     h('div', { class: 'divider' }, 'または'),
     h('div', { class: 'api-block' },
       apiBtn,
-      h('p', { class: 'hint' },
-        config.aiEnabled
-          ? `このサーバーに設定した OPENAI_API_KEY で直接生成します（モデル: ${config.model}）。`
-          : 'OpenAI APIで直接生成するには、サーバー起動前に環境変数 OPENAI_API_KEY を設定してください。設定しなくても、ChatGPTの返答を貼り付ける方法で使えます。')));
+      config.aiEnabled
+        ? h('p', { class: 'hint' }, `このサーバーに設定した OPENAI_API_KEY で直接生成します（モデル: ${config.model}）。`)
+        : null));
 
   const previewArea = h('div', { id: 'previewArea', class: 'preview-area' });
 
@@ -1392,6 +1400,13 @@ async function init() {
   try {
     const [configRes, prefsRes] = await Promise.allSettled([api('/api/config'), api('/api/prefs')]);
     if (configRes.status === 'fulfilled') config = configRes.value;
+    if (config.admin) {
+      const actions = document.querySelector('.topbar-actions');
+      const feedbackLink = document.getElementById('feedbackLink');
+      if (actions && feedbackLink) {
+        actions.insertBefore(h('a', { class: 'btn btn-ghost btn-sm', href: '/admin/feedback' }, '要望一覧'), feedbackLink);
+      }
+    }
     // 前回の「新しい献立」の入力内容があれば、フォームの初期値に使う
     if (prefsRes.status === 'fulfilled') applyFormPrefs(prefsRes.value.prefs);
   } catch {

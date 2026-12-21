@@ -6,10 +6,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { createApiHandler, HttpError } from './lib/api.js';
 import {
+  createFeedback,
   createMenu,
   deleteMenu,
   getFormPrefs,
   getMenu,
+  listFeedback,
   listMenus,
   openDb,
   reorderMenus,
@@ -17,7 +19,15 @@ import {
   setItemChecked,
   updateMenuDay,
 } from './lib/db.js';
+import {
+  createFeedbackLimiter,
+  normalizeFeedbackInput,
+  renderAdminFeedbackPage,
+  renderFeedbackPage,
+  renderThanksPage,
+} from './lib/feedback.js';
 import { PlanParseError } from './lib/parser.js';
+import { PAGE_STYLE } from './worker.js';
 
 const DEFAULT_DB = fileURLToPath(new URL('./data/app.db', import.meta.url));
 
@@ -29,7 +39,10 @@ const STATIC_FILES = {
 };
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_FORM_BYTES = 64 * 1024;
 const ALLOWED_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1']);
+// ローカル版は単一ユーザーなので、要望の連投制限は1つのキーで数える
+const localFeedbackLimiter = createFeedbackLimiter({ max: 5, windowMs: 10 * 60 * 1000 });
 
 function hostnameOf(host) {
   const value = String(host ?? '').trim().toLowerCase();
@@ -64,6 +77,34 @@ function verifyStateChangeFetch(req) {
   if (typeof site === 'string' && site !== 'same-origin' && site !== 'none') {
     throw new HttpError(403, 'クロスサイトからのリクエストは許可されていません。');
   }
+}
+
+async function readForm(req) {
+  const rawLength = req.headers['content-length'];
+  if (rawLength !== undefined && Number(rawLength) > MAX_FORM_BYTES) {
+    throw new HttpError(413, 'リクエストが大きすぎます。');
+  }
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_FORM_BYTES) throw new HttpError(413, 'リクエストが大きすぎます。');
+    chunks.push(chunk);
+  }
+  return new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+}
+
+function sendHtml(res, status, html) {
+  const body = Buffer.from(html, 'utf8');
+  res.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': body.length,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+  });
+  res.end(body);
 }
 
 function sendJson(res, status, data) {
@@ -155,7 +196,7 @@ export function createApp({
     getFormPrefs: (userId) => getFormPrefs(sqlite, userId ?? null),
     saveFormPrefs: (prefs, userId) => saveFormPrefs(sqlite, prefs, userId ?? null),
   };
-  const handleApi = createApiHandler({ db, apiKey, model, fetchImpl });
+  const handleApi = createApiHandler({ db, apiKey, model, fetchImpl, admin: true });
 
   async function handle(req, res) {
     verifyRequestBoundary(req);
@@ -166,6 +207,64 @@ export function createApp({
     if (path === '/logout' && req.method === 'GET') {
       res.writeHead(302, { Location: '/', 'Cache-Control': 'no-store' });
       res.end();
+      return;
+    }
+
+    if (path === '/feedback') {
+      if (req.method === 'GET' || req.method === 'HEAD') {
+        const page = String(url.searchParams.get('page') ?? '').slice(0, 300);
+        sendHtml(res, 200, renderFeedbackPage({ style: PAGE_STYLE, page }));
+        return;
+      }
+      if (req.method === 'POST') {
+        verifyStateChangeFetch(req);
+        const form = await readForm(req);
+        const raw = {
+          kind: form.get('kind'),
+          body: form.get('body'),
+          name: form.get('name'),
+          contact: form.get('contact'),
+          page: form.get('page') || url.searchParams.get('page') || String(req.headers.referer ?? ''),
+        };
+        let feedback;
+        try {
+          feedback = normalizeFeedbackInput(raw);
+        } catch (err) {
+          if (err instanceof HttpError) {
+            sendHtml(res, err.status, renderFeedbackPage({ style: PAGE_STYLE, error: err.message, values: raw, page: raw.page }));
+            return;
+          }
+          throw err;
+        }
+        if (!localFeedbackLimiter.hit('local')) {
+          sendHtml(
+            res,
+            429,
+            renderFeedbackPage({
+              style: PAGE_STYLE,
+              error: '短い間に何度も送信できません。少し待ってから、もう一度お試しください。',
+              values: raw,
+              page: raw.page,
+            }),
+          );
+          return;
+        }
+        createFeedback(sqlite, feedback, null);
+        sendHtml(res, 200, renderThanksPage({ style: PAGE_STYLE }));
+        return;
+      }
+      res.writeHead(405, { Allow: 'GET, HEAD, POST', 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Method Not Allowed');
+      return;
+    }
+
+    if (path === '/admin/feedback') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.writeHead(405, { Allow: 'GET, HEAD', 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Method Not Allowed');
+        return;
+      }
+      sendHtml(res, 200, renderAdminFeedbackPage({ style: PAGE_STYLE, entries: listFeedback(sqlite), username: '' }));
       return;
     }
 
