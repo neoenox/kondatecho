@@ -75,6 +75,7 @@ npx wrangler login                 # ブラウザで Cloudflare にログイン
 npx wrangler d1 create kondatecho  # 出力の database_id を wrangler.jsonc に貼る
 npx wrangler d1 migrations apply kondatecho --remote
 npx wrangler secret put OPENAI_API_KEY # 任意（API生成を使う場合）
+npx wrangler secret put GITHUB_TOKEN # 任意（要望を GitHub issue にする場合）
 npx wrangler deploy
 ```
 
@@ -109,7 +110,9 @@ npm run worker:dev              # http://localhost:8787
 - 管理者は「最初に作ったアカウント」です。環境変数 `ADMIN_EMAIL`（または Secret）にメールアドレスを設定すると、そのアカウントも管理者になります。
 - 管理者は `/admin/feedback` で一覧を読めます（アプリの上部にも「要望一覧」リンクが出ます）。
 - 本文は2000文字まで、同じ相手からの連投は10分間に5件までです。
-- D1 のマイグレーション `migrations/0005_feedback.sql` は自動デプロイのワークフローが適用します。
+- 送信時に `GITHUB_TOKEN` があれば、GitHub の `neoenox/kondatecho` リポジトリへ issue を作成します（issue タイトルは `[種類] 本文の先頭`、本文に種類・本文・お名前（あれば）・連絡先（あれば）・送信元ページ・送信日時を入れます。ラベルは種類ごとに入りますが、無いラベルは作らない）。トークンがない・API が失敗したときは、要望は D1 に保存されたまま「ありがとう、いただきました。」で終わります。issue 未作成の要望は、管理画面の一覧で「issue 未作成」と分かります。
+- 管理者は `/admin/feedback` の一覧から各要望に「issue を作る」「再送」ボタンを押せます（トークンを後から入れた場合に拾えます）。
+- D1 のマイグレーション `migrations/0005_feedback.sql`・`migrations/0006_feedback_issue.sql` は自動デプロイのワークフローが適用します。
 
 ### 自動デプロイ
 
@@ -128,7 +131,7 @@ npm test
 - `tests/parser.test.js` — 分量パース・買い物リスト集約・ChatGPT返答パーサー・プロンプト生成
 - `tests/api.test.js` — APIの一連の流れ（取り込み→保存→一覧→並べ替え→チェック→削除）、既存DBの移行、OpenAI連携（モック）
 - `tests/auth.test.js` — パスワードハッシュ、ログイン・新規登録画面、メールアドレスの記憶、セッション期限と延長
-- `tests/feedback.test.js` — 要望フォームの入力チェック・連投制限・保存・管理者一覧
+- `tests/feedback.test.js` — 要望フォームの入力チェック・連投制限・保存・管理者一覧・GitHub issue 作成
 
 ## 構成
 
@@ -139,6 +142,8 @@ lib/prompt.js       ChatGPTに送るプロンプト生成
 lib/parser.js       ChatGPT返答のJSON抽出・正規化
 lib/aggregate.js    分量パースと買い物リスト集約
 lib/db.js           SQLiteスキーマと保存・取得
+lib/feedback.js    要望フォームの入力チェック・連投制限・画面（Node / Workers 共通）
+lib/github.js      GitHub issue 作成（要望フォームの送信時に呼ぶ）
 public/index.html   画面の外枠
 public/app.js       画面の描画・操作（Vanilla JS）
 public/style.css    スタイル
@@ -162,6 +167,8 @@ data/app.db         保存データ（初回起動時に自動作成・.gitignor
 | PATCH | `/api/menus/:id/items/:itemId` | 買い物リストのチェック切り替え（`{ checked: true/false }`） |
 | GET/POST | `/feedback` | 要望フォーム（ログイン不要） |
 | GET | `/admin/feedback` | 要望一覧（管理者のみ） |
+| POST | `/admin/feedback/:id/issue` | 管理者がその要望の GitHub issue を作る |
+| POST | `/admin/feedback/:id/resend` | その要望をもう1つ GitHub issue として再送 |
 
 ## メモ
 
