@@ -4,3 +4,5 @@ OPENAI_API_KEY=
 OPENAI_MODEL=gpt-4o-mini
 # 設定すると新規登録に招待コードが必要になる
 SIGNUP_CODE=
+# 任意: 要望一覧の管理者メールアドレス（未設定なら最初に作ったアカウントが管理者）
+ADMIN_EMAIL=

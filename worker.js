@@ -3,7 +3,16 @@
 
 import { createAccount, createSession, deleteSession, getUserBySession, SESSION_DAYS, verifyLogin } from './lib/accounts.js';
 import { createApiHandler, HttpError } from './lib/api.js';
-import { openD1 } from './lib/db-d1.js';
+import { randomHex } from './lib/auth.js';
+import { createFeedback, listFeedback, openD1 } from './lib/db-d1.js';
+import {
+  createFeedbackLimiter,
+  normalizeFeedbackInput,
+  renderAdminFeedbackPage,
+  renderFeedbackPage,
+  renderForbiddenPage,
+  renderThanksPage,
+} from './lib/feedback.js';
 import { PlanParseError } from './lib/parser.js';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -13,9 +22,13 @@ const SESSION_MAX_AGE = SESSION_DAYS * 24 * 60 * 60;
 // 最後にログインしたメールアドレス（秘密ではないのでログアウト後も1年間保持し、ログイン画面で自動入力する）
 const LAST_USERNAME_COOKIE = 'kondatecho_last_username';
 const LAST_USERNAME_MAX_AGE = 365 * 24 * 60 * 60;
+const FEEDBACK_VISITOR_COOKIE = 'kondatecho_feedback_visitor';
+const FEEDBACK_VISITOR_MAX_AGE = 24 * 60 * 60;
 
 // アイソレート内で共有する同時生成カウンター（無料枠でも OpenAI の連打を抑える）
 const generationCounter = { active: 0 };
+// 要望フォームの軽い連投制限（テストから初期化できるように公開する）
+export const feedbackLimiter = createFeedbackLimiter({ max: 5, windowMs: 10 * 60 * 1000 });
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -139,6 +152,88 @@ function clearSessionCookie(url) {
   return `${SESSION_COOKIE}=; HttpOnly;${secure} SameSite=Lax; Path=/; Max-Age=0`;
 }
 
+function feedbackVisitorCookie(id, url) {
+  const secure = url.protocol === 'https:' ? ' Secure;' : '';
+  return `${FEEDBACK_VISITOR_COOKIE}=${id}; HttpOnly;${secure} SameSite=Lax; Path=/; Max-Age=${FEEDBACK_VISITOR_MAX_AGE}`;
+}
+
+function htmlResponse(html, status = 200) {
+  return new Response(html, {
+    status,
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+  });
+}
+
+function referrerPath(request) {
+  const referer = request.headers.get('referer');
+  if (!referer) return '';
+  try {
+    const ref = new URL(referer);
+    return ref.pathname + ref.search + ref.hash;
+  } catch {
+    return '';
+  }
+}
+
+/** 管理者は「環境変数 ADMIN_EMAIL に一致する人」または「最初に作ったアカウント」 */
+async function isAdminUser(env, user) {
+  if (!user) return false;
+  const configured = String(env.ADMIN_EMAIL ?? '').trim().toLowerCase();
+  if (configured && configured === String(user.username ?? '').trim().toLowerCase()) return true;
+  if (!env.DB) return false;
+  const row = await env.DB.prepare('SELECT MIN(id) AS firstId FROM users').first();
+  return Boolean(row) && Number(row.firstId) === Number(user.id);
+}
+
+async function handleFeedbackGet(request, url) {
+  const page = String(url.searchParams.get('page') ?? '').slice(0, 300);
+  const response = htmlResponse(renderFeedbackPage({ style: PAGE_STYLE, page }));
+  if (!getCookie(request, FEEDBACK_VISITOR_COOKIE)) {
+    response.headers.append('Set-Cookie', feedbackVisitorCookie(randomHex(16), url));
+  }
+  return response;
+}
+
+async function handleFeedbackPost(request, env, url, user) {
+  const form = await readForm(request);
+  const raw = {
+    kind: form.get('kind'),
+    body: form.get('body'),
+    name: form.get('name'),
+    contact: form.get('contact'),
+    page: form.get('page') || url.searchParams.get('page') || referrerPath(request),
+  };
+  let feedback;
+  try {
+    feedback = normalizeFeedbackInput(raw);
+  } catch (err) {
+    if (err instanceof HttpError) {
+      return htmlResponse(
+        renderFeedbackPage({ style: PAGE_STYLE, error: err.message, values: raw, page: raw.page }),
+        err.status,
+      );
+    }
+    throw err;
+  }
+  const visitor = getCookie(request, FEEDBACK_VISITOR_COOKIE);
+  const key = user ? `user:${user.id}` : `visitor:${visitor || 'anon'}`;
+  if (!feedbackLimiter.hit(key)) {
+    return htmlResponse(
+      renderFeedbackPage({
+        style: PAGE_STYLE,
+        error: '短い間に何度も送信できません。少し待ってから、もう一度お試しください。',
+        values: raw,
+        page: raw.page,
+      }),
+      429,
+    );
+  }
+  await createFeedback(env.DB, feedback, user ? user.id : null);
+  const response = htmlResponse(renderThanksPage({ style: PAGE_STYLE }));
+  if (!visitor) response.headers.append('Set-Cookie', feedbackVisitorCookie(randomHex(16), url));
+  return response;
+}
+
 function lastUsernameCookie(username, url) {
   const secure = url.protocol === 'https:' ? ' Secure;' : '';
   return `${LAST_USERNAME_COOKIE}=${encodeURIComponent(username)};${secure} SameSite=Lax; Path=/; Max-Age=${LAST_USERNAME_MAX_AGE}`;
@@ -155,7 +250,7 @@ function escapeHtml(text) {
     .replace(/'/g, '&#39;');
 }
 
-const PAGE_STYLE = `
+export const PAGE_STYLE = `
   *, *::before, *::after { box-sizing: border-box; }
   html { -webkit-text-size-adjust: 100%; }
   body {
@@ -334,7 +429,7 @@ function loginPage({ error = '', username = '' } = {}) {
     usernameHint: '以前にユーザー名で登録した場合は、そのユーザー名でもログインできます。',
     passwordHint: '8文字以上',
     forgotNote: true,
-    footer: 'アカウントをお持ちでない方は <a href="/signup">新規登録</a>',
+    footer: 'アカウントをお持ちでない方は <a href="/signup">新規登録</a> ・ <a href="/feedback?page=ログイン">要望・不具合</a>',
   });
 }
 
@@ -348,7 +443,7 @@ function signupPage({ error = '', username = '' } = {}) {
     username,
     usernameHint: 'ログインに使うメールアドレス（例: hanako@example.com）',
     passwordHint: '8文字以上で入力してください（200文字まで）',
-    footer: 'すでにアカウントをお持ちの方は <a href="/login">ログイン</a>',
+    footer: 'すでにアカウントをお持ちの方は <a href="/login">ログイン</a> ・ <a href="/feedback?page=新規登録">要望・不具合</a>',
   });
 }
 
@@ -431,6 +526,21 @@ export default {
         );
       }
 
+      if (path === '/feedback') {
+        const token = getCookie(request, SESSION_COOKIE);
+        const feedbackUser = token && env.DB ? await getUserBySession(env.DB, token) : null;
+        if (request.method === 'GET' || request.method === 'HEAD') {
+          return withSecurityHeaders(await handleFeedbackGet(request, url));
+        }
+        if (request.method === 'POST') {
+          verifyStateChangeFetch(request);
+          return withSecurityHeaders(await handleFeedbackPost(request, env, url, feedbackUser));
+        }
+        return withSecurityHeaders(
+          new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD, POST' } }),
+        );
+      }
+
       const sessionToken = getCookie(request, SESSION_COOKIE);
       const user = await getUserBySession(env.DB, sessionToken);
       if (!user) {
@@ -444,14 +554,29 @@ export default {
         return withSecurityHeaders(response);
       };
 
+      if (path === '/admin/feedback') {
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          return finish(
+            new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } }),
+          );
+        }
+        if (!(await isAdminUser(env, user))) {
+          return finish(htmlResponse(renderForbiddenPage({ style: PAGE_STYLE }), 403));
+        }
+        const entries = await listFeedback(env.DB);
+        return finish(htmlResponse(renderAdminFeedbackPage({ style: PAGE_STYLE, entries, username: user.username })));
+      }
+
       if (path.startsWith('/api/')) {
         if (request.method !== 'GET' && request.method !== 'HEAD') verifyStateChangeFetch(request);
+        const admin = request.method === 'GET' && path === '/api/config' ? await isAdminUser(env, user) : false;
         const api = createApiHandler({
           db: openD1(env.DB),
           apiKey: env.OPENAI_API_KEY || '',
           model: env.OPENAI_MODEL || 'gpt-4o-mini',
           fetchImpl: fetch,
           generationCounter,
+          admin,
         });
         const result = await api({
           method: request.method,

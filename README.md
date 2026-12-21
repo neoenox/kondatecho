@@ -42,8 +42,6 @@ APP_DB=./data/test.db npm start     # DBファイルを変更
 
 ## 使い方（OpenAI APIで直接生成・任意）
 
-`OPENAI_API_KEY` を設定すると、「OpenAI APIで直接生成」ボタンが有効になり、アプリから直接献立を生成できます。設定しなくても上記の貼り付け方式で全機能使えます。
-
 ```bash
 # .env ファイルを置く（.env.example をコピーして編集）か、環境変数を設定
 OPENAI_API_KEY=sk-...
@@ -92,8 +90,6 @@ npx wrangler deploy
 
 Cloudflare Access（メールのワンタイム PIN など）を使うこともできますが、無料プランでも支払い方法の登録が必要です。
 
-貼り付け方式だけを使う場合、`OPENAI_API_KEY` の Secret は不要です（「OpenAI APIで直接生成」ボタンが無効のままになり、OpenAI への課金も発生しません）。
-
 ローカルで Workers 版を動かす場合:
 
 ```bash
@@ -105,6 +101,15 @@ npm run worker:dev              # http://localhost:8787
 - データは D1 に保存されます。`data/app.db`（Node 版）とは別物です。
 - アカウント機能は Workers 版のみです（Node 版はローカルの単一ユーザー扱い）。
 - OpenAI API の利用料は従来どおり OpenAI 側に発生します（Cloudflare 側は無料枠内で運用可能）。
+
+### 要望フォーム
+
+アプリの「要望・不具合」リンク（`/feedback`）から、要望・不具合・その他を管理者に送れます。ログイン中でも未ログインでも送れ、お名前と連絡先は任意（匿名可）です。送信内容は D1 の `feedback` テーブルに保存し、送信元のページ名も自動で添えます。IP アドレスは保存しません。
+
+- 管理者は「最初に作ったアカウント」です。環境変数 `ADMIN_EMAIL`（または Secret）にメールアドレスを設定すると、そのアカウントも管理者になります。
+- 管理者は `/admin/feedback` で一覧を読めます（アプリの上部にも「要望一覧」リンクが出ます）。
+- 本文は2000文字まで、同じ相手からの連投は10分間に5件までです。
+- D1 のマイグレーション `migrations/0005_feedback.sql` は自動デプロイのワークフローが適用します。
 
 ### 自動デプロイ
 
@@ -123,6 +128,7 @@ npm test
 - `tests/parser.test.js` — 分量パース・買い物リスト集約・ChatGPT返答パーサー・プロンプト生成
 - `tests/api.test.js` — APIの一連の流れ（取り込み→保存→一覧→並べ替え→チェック→削除）、既存DBの移行、OpenAI連携（モック）
 - `tests/auth.test.js` — パスワードハッシュ、ログイン・新規登録画面、メールアドレスの記憶、セッション期限と延長
+- `tests/feedback.test.js` — 要望フォームの入力チェック・連投制限・保存・管理者一覧
 
 ## 構成
 
@@ -154,6 +160,8 @@ data/app.db         保存データ（初回起動時に自動作成・.gitignor
 | DELETE | `/api/menus/:id` | 献立を削除 |
 | PATCH | `/api/menus/order` | 献立一覧の並び順を保存（`{ ids: [並べ替え後のID順] }`） |
 | PATCH | `/api/menus/:id/items/:itemId` | 買い物リストのチェック切り替え（`{ checked: true/false }`） |
+| GET/POST | `/feedback` | 要望フォーム（ログイン不要） |
+| GET | `/admin/feedback` | 要望一覧（管理者のみ） |
 
 ## メモ
 
