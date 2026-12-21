@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { fromHex, hashPassword, randomHex, safeEqualHex, sha256Hex, toHex } from '../lib/auth.js';
 import { createSession, getUserBySession, SESSION_DAYS, SESSION_MS, verifyLogin } from '../lib/accounts.js';
-import worker from '../worker.js';
+import worker, { loginLimiter } from '../worker.js';
 
 test('auth: hex 変換とランダム値', () => {
   const hex = randomHex(16);
@@ -242,7 +242,13 @@ test('worker: ログイン成功で90日のセッションと1年間保持する
 });
 
 test('worker: ログアウトしても最後のメールアドレス Cookie は残す', async () => {
-  const res = await worker.fetch(new Request('https://kondatecho.example/logout'), { DB: makeFakeD1() });
+  const res = await worker.fetch(
+    new Request('https://kondatecho.example/logout', {
+      method: 'POST',
+      headers: { 'sec-fetch-site': 'same-origin' },
+    }),
+    { DB: makeFakeD1() },
+  );
   assert.equal(res.status, 302);
   assert.equal(res.headers.get('location'), '/login');
   const cookies = res.headers.getSetCookie();
@@ -281,4 +287,39 @@ test('accounts: セッションは使うたびに期限を延長し、1日以内
   for (const session of db.sessions.values()) session.expiresAt = new Date(Date.now() - 1000).toISOString();
   assert.equal(await getUserBySession(db, token), null);
   assert.equal(await verifyLogin(db, 'hanako_1', 'correct horse').then((u) => u.id), 1);
+});
+
+test('worker: ログインの総当たりを 10 回 / 15 分で制限する', async () => {
+  loginLimiter.reset();
+  const db = makeFakeD1([await makeUser(1, 'hanako@example.com', 'correct horse')]);
+  for (let i = 0; i < 10; i += 1) {
+    const res = await worker.fetch(
+      postForm('/login', { username: 'hanako@example.com', password: 'wrong' }),
+      { DB: db },
+    );
+    // パスワードが違うので 400（ログイン画面）が返る
+    assert.equal(res.status, 400, `attempt ${i}`);
+  }
+  const blocked = await worker.fetch(
+    postForm('/login', { username: 'hanako@example.com', password: 'correct horse' }),
+    { DB: db },
+  );
+  assert.equal(blocked.status, 400);
+  const html = await blocked.text();
+  assert.match(html, /短い間に何度もログインを試せません/);
+  loginLimiter.reset();
+});
+
+test('worker: Origin が "null" の状態変更リクエストは拒否する', async () => {
+  const db = makeFakeD1();
+  const res = await worker.fetch(
+    new Request('https://kondatecho.example/signup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', 'origin': 'null', 'sec-fetch-site': 'same-origin' },
+      body: new URLSearchParams({ username: 'a@example.com', password: 'correct horse' }).toString(),
+    }),
+    { DB: db },
+  );
+  assert.equal(res.status, 403);
+  assert.equal(db.users.length, 0);
 });

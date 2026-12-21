@@ -60,6 +60,8 @@ function verifyRequestBoundary(req) {
   }
   const origin = req.headers.origin;
   if (origin !== undefined) {
+    // "null" は sandboxed iframe / file:// などで付く。CSRF の経路になるため拒否する
+    if (String(origin).trim() === 'null') throw new HttpError(403, '許可されていないOriginです。');
     let allowed = false;
     try {
       const url = new URL(String(origin));
@@ -203,8 +205,14 @@ export function createApp({
     const url = new URL(req.url || '/', 'http://localhost');
     const path = url.pathname;
 
-    // ローカル版にアカウントはないが、画面のログアウトリンクを壊さないようにする
-    if (path === '/logout' && req.method === 'GET') {
+    // ローカル版にアカウントはないが、ログアウト操作（CSRF 対策のため POST のみ）を受け付ける
+    if (path === '/logout') {
+      if (req.method !== 'POST') {
+        res.writeHead(405, { Allow: 'POST', 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Method Not Allowed');
+        return;
+      }
+      verifyStateChangeFetch(req);
       res.writeHead(302, { Location: '/', 'Cache-Control': 'no-store' });
       res.end();
       return;
