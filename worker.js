@@ -31,6 +31,8 @@ const FEEDBACK_VISITOR_MAX_AGE = 24 * 60 * 60;
 const generationCounter = { active: 0 };
 // 要望フォームの軽い連投制限（テストから初期化できるように公開する）
 export const feedbackLimiter = createFeedbackLimiter({ max: 5, windowMs: 10 * 60 * 1000 });
+// ログインの総当たりを抑える制限（ユーザー名ごとに 10 回 / 15 分）
+export const loginLimiter = createFeedbackLimiter({ max: 10, windowMs: 15 * 60 * 1000 });
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -120,9 +122,10 @@ async function readForm(request) {
 
 function verifyOrigin(request, url) {
   const origin = request.headers.get('origin');
-  // "null" は Referrer-Policy: no-referrer のページからのフォーム送信などで付く
-  // （その場合も Sec-Fetch-Site / SameSite Cookie で守る）
-  if (origin === null || origin === 'null') return;
+  // Origin ヘッダーが付いていない（GET など）場合は許可する
+  if (origin === null) return;
+  // "null" は sandboxed iframe / file:// などで付く。CSRF の経路になるため拒否する
+  if (origin === 'null') throw new HttpError(403, '許可されていないOriginです。');
   if (origin !== url.origin) throw new HttpError(403, '許可されていないOriginです。');
 }
 
@@ -217,7 +220,7 @@ async function handleFeedbackPost(request, env, url, user) {
 
 function lastUsernameCookie(username, url) {
   const secure = url.protocol === 'https:' ? ' Secure;' : '';
-  return `${LAST_USERNAME_COOKIE}=${encodeURIComponent(username)};${secure} SameSite=Lax; Path=/; Max-Age=${LAST_USERNAME_MAX_AGE}`;
+  return `${LAST_USERNAME_COOKIE}=${encodeURIComponent(username)}; HttpOnly;${secure} SameSite=Lax; Path=/; Max-Age=${LAST_USERNAME_MAX_AGE}`;
 }
 
 // ---------- ログイン・新規登録の画面 ----------
@@ -454,6 +457,13 @@ async function handleLogin(request, env, url) {
   const form = await readForm(request);
   const identifier = normalizeIdentifier(form.get('username'));
   const password = String(form.get('password') ?? '');
+  const limitKey = `login:${identifier || 'anon'}`;
+  if (!loginLimiter.hit(limitKey)) {
+    return loginPage({
+      error: '短い間に何度もログインを試せません。少し待ってから、もう一度お試しください。',
+      username: identifier,
+    });
+  }
   const user = await verifyLogin(env.DB, identifier, password);
   if (!user) {
     return loginPage({
@@ -484,8 +494,8 @@ export default {
 
       if (path === '/login' || path === '/signup' || path === '/logout') {
         if (path === '/logout') {
-          if (request.method !== 'GET' && request.method !== 'POST') {
-            return withSecurityHeaders(new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, POST' } }));
+          if (request.method !== 'POST') {
+            return withSecurityHeaders(new Response('Method Not Allowed', { status: 405, headers: { Allow: 'POST' } }));
           }
           return withSecurityHeaders(await handleLogout(request, env, url));
         }
@@ -503,7 +513,7 @@ export default {
           );
         }
         return withSecurityHeaders(
-          new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, POST' } }),
+          new Response('Method Not Allowed', { status: 405, headers: { Allow: 'POST' } }),
         );
       }
 

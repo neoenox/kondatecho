@@ -515,3 +515,18 @@ test('db: getFeedback / setFeedbackIssue で issue URL を保存・取得でき�
   const list = listFeedback(db);
   assert.equal(list[0].issueUrl, 'https://github.com/neoenox/kondatecho/issues/1');
 });
+
+test('worker: Cookie のない匿名送信者は共有カウンターを使わない', async () => {
+  feedbackLimiter.reset();
+  const d1 = makeD1();
+  // Cookie なしで 6 件送っても、それぞれ固有キーなので全て成功する
+  for (let i = 0; i < 6; i += 1) {
+    const res = await worker.fetch(
+      postFeedback({ kind: 'other', body: `cookieless ${i}` }, {}),
+      { DB: d1 },
+    );
+    assert.equal(res.status, 200, `cookieless ${i}`);
+  }
+  assert.equal(d1.sqlite.prepare('SELECT COUNT(*) AS n FROM feedback').get().n, 6);
+  feedbackLimiter.reset();
+});

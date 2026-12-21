@@ -96,16 +96,20 @@ button, input, textarea, select {
   margin: 0 auto;
   padding: 12px 24px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px 12px;
 }
 
 .topbar-actions {
-  display: inline-flex;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
   flex-shrink: 0;
+  max-width: 100%;
 }
 
 .brand {
@@ -114,6 +118,8 @@ button, input, textarea, select {
   gap: 11px;
   text-decoration: none;
   min-width: 0;
+  flex: 0 0 auto;
+  max-width: 100%;
 }
 
 .brand-seal {
@@ -136,6 +142,7 @@ button, input, textarea, select {
   display: flex;
   flex-direction: column;
   line-height: 1.25;
+  min-width: 0;
 }
 
 .brand-name {
@@ -143,6 +150,7 @@ button, input, textarea, select {
   font-size: 1.2rem;
   font-weight: 600;
   letter-spacing: 0.1em;
+  white-space: nowrap;
 }
 
 .brand-sub {
@@ -1766,6 +1774,12 @@ button.meal-btn:hover .meal-arrow {
 @media (max-width: 640px) {
   .topbar-inner {
     padding: 10px 16px;
+  }
+
+  .topbar-actions {
+    flex: 1 1 100%;
+    width: 100%;
+    justify-content: flex-start;
   }
 
   .brand-seal {

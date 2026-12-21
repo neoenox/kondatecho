@@ -1,5 +1,7 @@
 // こんだて帖 — フロントエンド（依存なし・Vanilla JS）
 
+import { dayFixKey, getDayFixState } from './day-fix-state.js';
+
 const app = document.getElementById('app');
 const dialog = document.getElementById('recipeDialog');
 const dayDialog = document.getElementById('dayFixDialog');
@@ -36,7 +38,9 @@ function h(tag, props, ...children) {
         Object.assign(node.style, value);
       } else if (key.startsWith('on') && typeof value === 'function') {
         node.addEventListener(key.slice(2).toLowerCase(), value);
-      } else if (key in node) {
+      } else if (key === 'innerHTML' || key === 'outerHTML') {
+    // innerHTML / outerHTML への代入は XSS の経路になるため拒否する
+  } else if (key in node) {
         try {
           node[key] = value;
         } catch {
@@ -879,6 +883,7 @@ let currentMenu = null;
 async function renderDetail(seq, id) {
   detailTab = 'meals';
   currentMenu = null;
+  shopQueues.clear();
   showLoading();
   let data;
   try {
@@ -1207,6 +1212,7 @@ function updateShopSummary(menu) {
 // ---------- 1日だけ ChatGPT で修正 ----------
 
 let dayFix = null;
+const dayFixStates = new Map();
 let dayPromptSeq = 0;
 let dayPromptTimer = null;
 
@@ -1215,8 +1221,8 @@ function dayFixLabel(day, index) {
   return day.dayLabel || `${index + 1}日目`;
 }
 
-function dayFixPayload() {
-  const { day } = dayFix;
+function dayFixPayload(state = dayFix) {
+  const { day } = state;
   const withServings = day.meals.find((meal) => meal.recipe && meal.recipe.servings);
   return {
     date: day.date ?? undefined,
@@ -1224,7 +1230,7 @@ function dayFixPayload() {
     meals: day.meals.map((meal) => ({ type: meal.type, name: meal.name, recipe: meal.recipe })),
     servings: withServings ? servingsLabel(withServings.recipe.servings) : undefined,
     notes: newForm.notes,
-    extra: dayFix.extra,
+    extra: state.extra,
   };
 }
 
@@ -1232,17 +1238,21 @@ async function loadDayPrompt() {
   const state = dayFix;
   if (!state) return;
   const seq = ++dayPromptSeq;
+  const extra = state.extra;
   let text = '';
   let ok = true;
   try {
-    const res = await api('/api/prompt/day', { method: 'POST', body: dayFixPayload() });
+    const res = await api('/api/prompt/day', { method: 'POST', body: dayFixPayload(state) });
     text = res.prompt;
   } catch (err) {
     text = `プロンプトの準備に失敗しました: ${err.message}`;
     ok = false;
   }
-  if (!state || state !== dayFix || seq !== dayPromptSeq || !state.refs) return;
+  if (!state || seq !== dayPromptSeq) return;
+  // ダイアログを閉じた後でも、その日の状態には生成結果を残す
   state.prompt = ok ? text : '';
+  state.promptExtra = ok ? extra : null;
+  if (state !== dayFix || !state.refs) return;
   state.refs.promptBox.textContent = text;
   state.refs.openBtn.href = state.prompt ? chatgptUrl(state.prompt) : '#';
 }
@@ -1256,11 +1266,14 @@ function openDayFix(index) {
   const menu = currentMenu;
   const day = menu && Array.isArray(menu.days) ? menu.days[index] : null;
   if (!day) return;
-  dayFix = { menu, index, day, extra: '', prompt: '', busy: false, refs: null };
-  buildDayFixDialog();
+  clearTimeout(dayPromptTimer);
   if (dayDialog.open) dayDialog.close();
+  const key = dayFixKey(menu, day, index);
+  const state = getDayFixState(dayFixStates, key, { menu, day, index });
+  dayFix = state;
+  buildDayFixDialog();
   dayDialog.showModal();
-  loadDayPrompt();
+  if (!state.prompt || state.promptExtra !== state.extra) loadDayPrompt();
 }
 
 function buildDayFixDialog() {
@@ -1274,16 +1287,17 @@ function buildDayFixDialog() {
     maxlength: 300,
     placeholder: '例: もっと子どもが食べやすい、豚肉を使わない、時短に',
     'aria-label': 'この日の希望',
+    value: state.extra,
     onInput: () => {
       state.extra = extraInput.value;
       refreshDayPrompt();
     },
   });
 
-  const promptBox = h('pre', { class: 'prompt-box', 'aria-live': 'polite' }, 'プロンプトを準備中…');
+  const promptBox = h('pre', { class: 'prompt-box', 'aria-live': 'polite' }, state.prompt || 'プロンプトを準備中…');
   const openBtn = h('a', {
     class: 'btn btn-primary btn-sm',
-    href: '#',
+    href: state.prompt ? chatgptUrl(state.prompt) : '#',
     target: '_blank',
     rel: 'noopener noreferrer',
     onClick: (event) => {
@@ -1318,6 +1332,10 @@ function buildDayFixDialog() {
     spellcheck: false,
     placeholder: 'ChatGPTの返答をそのまま貼り付けてください（```json のコードブロックごとでOK）',
     'aria-label': 'ChatGPTの返答',
+    value: state.reply,
+    onInput: () => {
+      state.reply = pasteArea.value;
+    },
   });
   const statusEl = h('div', { class: 'form-status', role: 'status', 'aria-live': 'polite' });
   const importBtn = h('button', {
@@ -1354,6 +1372,7 @@ function buildDayFixDialog() {
 async function replaceDay({ btn, statusEl, pasteArea }) {
   const state = dayFix;
   if (!state || state.busy) return;
+  state.reply = pasteArea.value;
   const text = pasteArea.value.trim();
   if (!text) {
     setStatus(statusEl, 'error', 'ChatGPTの返答を貼り付けてください。');
@@ -1368,10 +1387,22 @@ async function replaceDay({ btn, statusEl, pasteArea }) {
       method: 'POST',
       body: { text, date: state.day.date ?? undefined, dayLabel: state.day.dayLabel ?? undefined },
     });
-    if (state !== dayFix) return;
+    if (state !== dayFix) {
+      state.busy = false;
+      return;
+    }
     const res = await api(`/api/menus/${state.menu.id}/days`, { method: 'PATCH', body: { day: parsed.day } });
-    if (state !== dayFix) return;
+    if (state !== dayFix) {
+      state.busy = false;
+      if (currentMenu && currentMenu.id === state.menu.id) {
+        currentMenu = res.menu;
+        renderDetailView();
+        toast('この日の献立を置き換えました');
+      }
+      return;
+    }
     currentMenu = res.menu;
+    dayFixStates.delete(state.key);
     dayFix = null;
     dayDialog.close();
     renderDetailView();
@@ -1419,6 +1450,7 @@ async function init() {
     if (event.target === dayDialog) dayDialog.close();
   });
   dayDialog.addEventListener('close', () => {
+    clearTimeout(dayPromptTimer);
     dayFix = null;
   });
   window.addEventListener('hashchange', route);
