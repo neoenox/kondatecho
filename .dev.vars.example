@@ -6,3 +6,5 @@ OPENAI_MODEL=gpt-4o-mini
 SIGNUP_CODE=
 # 任意: 要望一覧の管理者メールアドレス（未設定なら最初に作ったアカウントが管理者）
 ADMIN_EMAIL=
+# GitHub issue 作成用トークン（未設定なら要望は D1 にだけ保存される）
+GITHUB_TOKEN=

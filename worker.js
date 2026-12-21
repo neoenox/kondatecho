@@ -4,15 +4,17 @@
 import { createAccount, createSession, deleteSession, getUserBySession, SESSION_DAYS, verifyLogin } from './lib/accounts.js';
 import { createApiHandler, HttpError } from './lib/api.js';
 import { randomHex } from './lib/auth.js';
-import { createFeedback, listFeedback, openD1 } from './lib/db-d1.js';
+import { createFeedback, listFeedback, openD1, getFeedback, setFeedbackIssue } from './lib/db-d1.js';
 import {
   createFeedbackLimiter,
-  normalizeFeedbackInput,
+  buildFeedbackValues,
+  pageParamFromUrl,
   renderAdminFeedbackPage,
   renderFeedbackPage,
   renderForbiddenPage,
-  renderThanksPage,
+  submitFeedbackForm,
 } from './lib/feedback.js';
+import { createFeedbackIssue, DEFAULT_GITHUB_REPO } from './lib/github.js';
 import { PlanParseError } from './lib/parser.js';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -167,17 +169,6 @@ function htmlResponse(html, status = 200) {
   });
 }
 
-function referrerPath(request) {
-  const referer = request.headers.get('referer');
-  if (!referer) return '';
-  try {
-    const ref = new URL(referer);
-    return ref.pathname + ref.search + ref.hash;
-  } catch {
-    return '';
-  }
-}
-
 /** 管理者は「環境変数 ADMIN_EMAIL に一致する人」または「最初に作ったアカウント」 */
 async function isAdminUser(env, user) {
   if (!user) return false;
@@ -189,7 +180,7 @@ async function isAdminUser(env, user) {
 }
 
 async function handleFeedbackGet(request, url) {
-  const page = String(url.searchParams.get('page') ?? '').slice(0, 300);
+  const page = pageParamFromUrl(url);
   const response = htmlResponse(renderFeedbackPage({ style: PAGE_STYLE, page }));
   if (!getCookie(request, FEEDBACK_VISITOR_COOKIE)) {
     response.headers.append('Set-Cookie', feedbackVisitorCookie(randomHex(16), url));
@@ -199,45 +190,31 @@ async function handleFeedbackGet(request, url) {
 
 async function handleFeedbackPost(request, env, url, user) {
   const form = await readForm(request);
-  const raw = {
-    kind: form.get('kind'),
-    body: form.get('body'),
-    name: form.get('name'),
-    contact: form.get('contact'),
-    page: form.get('page') || url.searchParams.get('page') || referrerPath(request),
-  };
-  let feedback;
-  try {
-    feedback = normalizeFeedbackInput(raw);
-  } catch (err) {
-    if (err instanceof HttpError) {
-      return htmlResponse(
-        renderFeedbackPage({ style: PAGE_STYLE, error: err.message, values: raw, page: raw.page }),
-        err.status,
-      );
-    }
-    throw err;
-  }
+  const values = buildFeedbackValues(form, url, request.headers.get('referer'));
   const visitor = getCookie(request, FEEDBACK_VISITOR_COOKIE);
-  // Cookie がない匿名送信者には、送信ごとに固有の ID を振って共有キーを避ける
-  const visitorId = visitor || randomHex(16);
-  const key = user ? `user:${user.id}` : `visitor:${visitorId}`;
-  if (!feedbackLimiter.hit(key)) {
-    const response = htmlResponse(
-      renderFeedbackPage({
-        style: PAGE_STYLE,
-        error: '短い間に何度も送信できません。少し待ってから、もう一度お試しください。',
-        values: raw,
-        page: raw.page,
-      }),
-      429,
-    );
-    if (!visitor) response.headers.append('Set-Cookie', feedbackVisitorCookie(visitorId, url));
-    return response;
-  }
-  await createFeedback(env.DB, feedback, user ? user.id : null);
-  const response = htmlResponse(renderThanksPage({ style: PAGE_STYLE }));
-  if (!visitor) response.headers.append('Set-Cookie', feedbackVisitorCookie(visitorId, url));
+  const result = await submitFeedbackForm({
+    values,
+    userId: user ? user.id : null,
+    limiter: feedbackLimiter,
+    saveFeedback: async (feedback, userId) => {
+      const saved = await createFeedback(env.DB, feedback, userId ?? null);
+      // GitHub issue 作成を試みる。トークンがない・失敗しても要望は保存済み
+      if (env.GITHUB_TOKEN) {
+        try {
+          const issue = await createFeedbackIssue(saved, env.GITHUB_TOKEN, env.GITHUB_REPO || DEFAULT_GITHUB_REPO);
+          await setFeedbackIssue(env.DB, saved.id, issue.url);
+        } catch {
+          // issue 作成に失敗しても、要望は D1 に保存されている
+        }
+      }
+      return saved;
+    },
+    style: PAGE_STYLE,
+    getVisitorId: () => visitor,
+    newVisitorCookie: () => feedbackVisitorCookie(randomHex(16), url),
+  });
+  const response = htmlResponse(result.html, result.status);
+  if (result.setVisitorCookie) response.headers.append('Set-Cookie', result.setVisitorCookie);
   return response;
 }
 
@@ -536,7 +513,7 @@ export default {
           );
         }
         return withSecurityHeaders(
-          new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, POST' } }),
+          new Response('Method Not Allowed', { status: 405, headers: { Allow: 'POST' } }),
         );
       }
 
@@ -567,6 +544,34 @@ export default {
         if (renewCookie) response.headers.append('Set-Cookie', renewCookie);
         return withSecurityHeaders(response);
       };
+
+      // 管理者用の「issue を作る」「再送」ボタン（フォームの POST を受け取る）
+      const issueMatch = /^\/admin\/feedback\/(\d+)\/(issue|resend)$/.exec(path);
+      if (issueMatch) {
+        if (request.method !== 'POST') {
+          return finish(new Response('Method Not Allowed', { status: 405, headers: { Allow: 'POST' } }));
+        }
+        if (!(await isAdminUser(env, user))) {
+          return finish(htmlResponse(renderForbiddenPage({ style: PAGE_STYLE }), 403));
+        }
+        await readForm(request);
+        const id = Number(issueMatch[1]);
+        const entry = await getFeedback(env.DB, id);
+        if (!entry) {
+          return finish(new Response('Not Found', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' } }));
+        }
+        if (issueMatch[2] === 'issue' && entry.issueUrl) {
+          // すでに issue があるので何もしない
+        } else {
+          try {
+            const issue = await createFeedbackIssue(entry, env.GITHUB_TOKEN, env.GITHUB_REPO || DEFAULT_GITHUB_REPO);
+            await setFeedbackIssue(env.DB, id, issue.url);
+          } catch {
+            // issue 作成に失敗しても、一覧はそのまま返す
+          }
+        }
+        return finish(redirect('/admin/feedback'));
+      }
 
       if (path === '/admin/feedback') {
         if (request.method !== 'GET' && request.method !== 'HEAD') {
