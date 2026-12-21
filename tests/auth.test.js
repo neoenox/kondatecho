@@ -235,7 +235,7 @@ test('worker: ログイン成功で90日のセッションと1年間保持する
   assert.ok(usernameCookie);
   assert.match(usernameCookie, /kondatecho_last_username=hanako%40example.com/);
   assert.match(usernameCookie, new RegExp(`Max-Age=${365 * 24 * 60 * 60}`));
-  assert.doesNotMatch(usernameCookie, /HttpOnly/);
+  assert.match(usernameCookie, /HttpOnly/);
   const stored = [...db.sessions.values()][0];
   const days = (new Date(stored.expiresAt).getTime() - Date.now()) / (24 * 60 * 60 * 1000);
   assert.ok(days > SESSION_DAYS - 0.1 && days <= SESSION_DAYS + 0.01);

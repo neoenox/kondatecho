@@ -36,7 +36,9 @@ function h(tag, props, ...children) {
         Object.assign(node.style, value);
       } else if (key.startsWith('on') && typeof value === 'function') {
         node.addEventListener(key.slice(2).toLowerCase(), value);
-      } else if (key in node) {
+      } else if (key === 'innerHTML' || key === 'outerHTML') {
+    // innerHTML / outerHTML への代入は XSS の経路になるため拒否する
+  } else if (key in node) {
         try {
           node[key] = value;
         } catch {
@@ -879,6 +881,7 @@ let currentMenu = null;
 async function renderDetail(seq, id) {
   detailTab = 'meals';
   currentMenu = null;
+  shopQueues.clear();
   showLoading();
   let data;
   try {
