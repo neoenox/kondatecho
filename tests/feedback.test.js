@@ -295,3 +295,18 @@ test('server: ローカル版でも要望を送って一覧で読める', async 
   assert.equal(admin.status, 200);
   assert.match(await admin.text(), /ローカル版テスト/);
 });
+
+test('worker: Cookie のない匿名送信者は共有カウンターを使わない', async () => {
+  feedbackLimiter.reset();
+  const d1 = makeD1();
+  // Cookie なしで 6 件送っても、それぞれ固有キーなので全て成功する
+  for (let i = 0; i < 6; i += 1) {
+    const res = await worker.fetch(
+      postFeedback({ kind: 'other', body: `cookieless ${i}` }, {}),
+      { DB: d1 },
+    );
+    assert.equal(res.status, 200, `cookieless ${i}`);
+  }
+  assert.equal(d1.sqlite.prepare('SELECT COUNT(*) AS n FROM feedback').get().n, 6);
+  feedbackLimiter.reset();
+});

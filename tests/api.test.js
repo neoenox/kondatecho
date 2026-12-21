@@ -407,6 +407,7 @@ test('API: Host / Origin / Sec-Fetch-Site を検証する', async (t) => {
   assert.equal(await rawGet({ Host: 'evil.example' }), 403);
   assert.equal(await rawGet({ Host: '127.0.0.1' }), 200);
   assert.equal(await rawGet({ Origin: 'https://evil.example' }), 403);
+  assert.equal(await rawGet({ Origin: 'null' }), 403);
   assert.equal(await rawGet({ Origin: 'http://127.0.0.1:3000' }), 200);
 
   const crossSitePost = await fetch(app.base + '/api/prompt', {

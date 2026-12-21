@@ -29,6 +29,8 @@ const FEEDBACK_VISITOR_MAX_AGE = 24 * 60 * 60;
 const generationCounter = { active: 0 };
 // 要望フォームの軽い連投制限（テストから初期化できるように公開する）
 export const feedbackLimiter = createFeedbackLimiter({ max: 5, windowMs: 10 * 60 * 1000 });
+// ログインの総当たりを抑える制限（ユーザー名ごとに 10 回 / 15 分）
+export const loginLimiter = createFeedbackLimiter({ max: 10, windowMs: 15 * 60 * 1000 });
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -118,9 +120,10 @@ async function readForm(request) {
 
 function verifyOrigin(request, url) {
   const origin = request.headers.get('origin');
-  // "null" は Referrer-Policy: no-referrer のページからのフォーム送信などで付く
-  // （その場合も Sec-Fetch-Site / SameSite Cookie で守る）
-  if (origin === null || origin === 'null') return;
+  // Origin ヘッダーが付いていない（GET など）場合は許可する
+  if (origin === null) return;
+  // "null" は sandboxed iframe / file:// などで付く。CSRF の経路になるため拒否する
+  if (origin === 'null') throw new HttpError(403, '許可されていないOriginです。');
   if (origin !== url.origin) throw new HttpError(403, '許可されていないOriginです。');
 }
 
@@ -216,9 +219,11 @@ async function handleFeedbackPost(request, env, url, user) {
     throw err;
   }
   const visitor = getCookie(request, FEEDBACK_VISITOR_COOKIE);
-  const key = user ? `user:${user.id}` : `visitor:${visitor || 'anon'}`;
+  // Cookie がない匿名送信者には、送信ごとに固有の ID を振って共有キーを避ける
+  const visitorId = visitor || randomHex(16);
+  const key = user ? `user:${user.id}` : `visitor:${visitorId}`;
   if (!feedbackLimiter.hit(key)) {
-    return htmlResponse(
+    const response = htmlResponse(
       renderFeedbackPage({
         style: PAGE_STYLE,
         error: '短い間に何度も送信できません。少し待ってから、もう一度お試しください。',
@@ -227,10 +232,12 @@ async function handleFeedbackPost(request, env, url, user) {
       }),
       429,
     );
+    if (!visitor) response.headers.append('Set-Cookie', feedbackVisitorCookie(visitorId, url));
+    return response;
   }
   await createFeedback(env.DB, feedback, user ? user.id : null);
   const response = htmlResponse(renderThanksPage({ style: PAGE_STYLE }));
-  if (!visitor) response.headers.append('Set-Cookie', feedbackVisitorCookie(randomHex(16), url));
+  if (!visitor) response.headers.append('Set-Cookie', feedbackVisitorCookie(visitorId, url));
   return response;
 }
 
@@ -473,6 +480,13 @@ async function handleLogin(request, env, url) {
   const form = await readForm(request);
   const identifier = normalizeIdentifier(form.get('username'));
   const password = String(form.get('password') ?? '');
+  const limitKey = `login:${identifier || 'anon'}`;
+  if (!loginLimiter.hit(limitKey)) {
+    return loginPage({
+      error: '短い間に何度もログインを試せません。少し待ってから、もう一度お試しください。',
+      username: identifier,
+    });
+  }
   const user = await verifyLogin(env.DB, identifier, password);
   if (!user) {
     return loginPage({
@@ -503,8 +517,8 @@ export default {
 
       if (path === '/login' || path === '/signup' || path === '/logout') {
         if (path === '/logout') {
-          if (request.method !== 'GET' && request.method !== 'POST') {
-            return withSecurityHeaders(new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, POST' } }));
+          if (request.method !== 'POST') {
+            return withSecurityHeaders(new Response('Method Not Allowed', { status: 405, headers: { Allow: 'POST' } }));
           }
           return withSecurityHeaders(await handleLogout(request, env, url));
         }
