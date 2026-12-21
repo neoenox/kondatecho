@@ -312,21 +312,25 @@ function cardMenuIds(grid) {
 
 /** 並び順をサーバーに保存する。続けて操作しても最後の並び順が残るように順番に送る。 */
 function queueOrderSave(grid, successMessage) {
-  orderSaveTail = orderSaveTail
-    .then(async () => {
-      if (!grid.isConnected) return;
-      const ids = cardMenuIds(grid);
-      try {
-        await api('/api/menus/order', { method: 'PATCH', body: { ids } });
-        if (successMessage) toast(successMessage);
-      } catch (err) {
-        toast(`並び順を保存できませんでした: ${err.message}`);
-        const hash = location.hash;
-        if (grid.isConnected && (hash === '' || hash === '#/' || hash === '#/')) route();
-      }
-    })
-    .catch(() => {});
-  return orderSaveTail;
+  const run = async () => {
+    if (!grid.isConnected) return;
+    const ids = cardMenuIds(grid);
+    try {
+      await api('/api/menus/order', { method: 'PATCH', body: { ids } });
+      if (successMessage) toast(successMessage);
+    } catch (err) {
+      toast(`並び順を保存できませんでした: ${err.message}`);
+      const hash = location.hash;
+      if (grid.isConnected && (hash === '' || hash === '#/' || hash === '#/')) route();
+    }
+  };
+  const current = orderSaveTail.then(run).catch(() => {});
+  orderSaveTail = current;
+  // キューが空になったら参照を解放してメモリ蓄積を防ぐ
+  current.then(() => {
+    if (orderSaveTail === current) orderSaveTail = Promise.resolve();
+  });
+  return current;
 }
 
 function startMenuDrag(event, card) {
@@ -931,6 +935,7 @@ function renderDetailView() {
         h('h1', { class: 'detail-title' }, menu.title),
         h('div', { class: 'detail-meta' }, meta)),
       h('div', { class: 'detail-head-actions' },
+        h('button', { class: 'btn btn-ghost btn-sm', type: 'button', onClick: () => printMenu(menu) }, '印刷 / PDF'),
         h('button', { class: 'btn btn-danger-ghost btn-sm', type: 'button', onClick: () => handleDelete(menu) }, 'この献立を削除'))));
 
   const tabMeals = h('button', {
@@ -952,6 +957,124 @@ function renderDetailView() {
   }, detailTab === 'meals' ? renderMealsTab(menu) : renderShopTab(menu));
 
   app.replaceChildren(header, tabs, body);
+}
+
+function printMenu(menu) {
+  const printRoot = document.createElement('div');
+  printRoot.className = 'print-view';
+
+  const title = document.createElement('h1');
+  title.className = 'print-title';
+  title.textContent = menu.title;
+  printRoot.appendChild(title);
+
+  const meta = document.createElement('p');
+  meta.className = 'print-meta';
+  const dated = menu.days.map((d) => d.date).filter(Boolean);
+  const start = dated[0] || '';
+  const end = dated.length > 0 ? dated[dated.length - 1] : '';
+  const mealCount = menu.days.reduce((n, d) => n + d.meals.length, 0);
+  const parts = [];
+  if (start) parts.push(periodRange(start, end));
+  parts.push(`${menu.days.length}日分`);
+  parts.push(`料理 ${mealCount}品`);
+  parts.push(menu.source === 'api' ? 'OpenAI APIで生成' : 'ChatGPTから取り込み');
+  meta.textContent = parts.join('  /  ');
+  printRoot.appendChild(meta);
+
+  // 献立表
+  for (const day of menu.days) {
+    const dayBlock = document.createElement('section');
+    dayBlock.className = 'print-day';
+    const dayTitle = document.createElement('h2');
+    dayTitle.textContent = day.date
+      ? `${fmtShort(day.date)}${day.dayLabel ? ` (${day.dayLabel})` : ''}`
+      : (day.dayLabel || '日付なし');
+    dayBlock.appendChild(dayTitle);
+    for (const meal of day.meals) {
+      const mealBlock = document.createElement('div');
+      mealBlock.className = 'print-meal';
+      const mealName = document.createElement('h3');
+      mealName.textContent = `${meal.type}  ${meal.name}`;
+      mealBlock.appendChild(mealName);
+      if (meal.recipe && meal.recipe.servings) {
+        const serv = document.createElement('p');
+        serv.className = 'print-servings';
+        serv.textContent = `分量: ${servingsLabel(meal.recipe.servings)}`;
+        mealBlock.appendChild(serv);
+      }
+      if (meal.recipe && Array.isArray(meal.recipe.ingredients) && meal.recipe.ingredients.length) {
+        const ingTitle = document.createElement('p');
+        ingTitle.className = 'print-sub';
+        ingTitle.textContent = '材料';
+        mealBlock.appendChild(ingTitle);
+        const ul = document.createElement('ul');
+        for (const ing of meal.recipe.ingredients) {
+          const li = document.createElement('li');
+          const amt = ing.amount != null && ing.amount !== '' ? `${ing.amount}${ing.unit ? ' ' + ing.unit : ''} ` : '';
+          li.textContent = `${amt}${ing.name}`;
+          ul.appendChild(li);
+        }
+        mealBlock.appendChild(ul);
+      }
+      if (meal.recipe && Array.isArray(meal.recipe.steps) && meal.recipe.steps.length) {
+        const stepTitle = document.createElement('p');
+        stepTitle.className = 'print-sub';
+        stepTitle.textContent = '作り方';
+        mealBlock.appendChild(stepTitle);
+        const ol = document.createElement('ol');
+        for (const step of meal.recipe.steps) {
+          const li = document.createElement('li');
+          li.textContent = step;
+          ol.appendChild(li);
+        }
+        mealBlock.appendChild(ol);
+      }
+      dayBlock.appendChild(mealBlock);
+    }
+    printRoot.appendChild(dayBlock);
+  }
+
+  // 買い物リスト
+  if (menu.shoppingItems && menu.shoppingItems.length) {
+    const shopSection = document.createElement('section');
+    shopSection.className = 'print-shop';
+    const shopTitle = document.createElement('h2');
+    shopTitle.textContent = '買い物リスト';
+    shopSection.appendChild(shopTitle);
+    const groups = new Map();
+    for (const item of menu.shoppingItems) {
+      const cat = item.category || 'その他';
+      if (!groups.has(cat)) groups.set(cat, []);
+      groups.get(cat).push(item);
+    }
+    for (const [cat, items] of groups) {
+      const catTitle = document.createElement('h3');
+      catTitle.textContent = cat;
+      shopSection.appendChild(catTitle);
+      const ul = document.createElement('ul');
+      for (const item of items) {
+        const li = document.createElement('li');
+        const amt = item.amount != null && item.amount !== '' ? `${item.amount}${item.unit ? ' ' + item.unit : ''} ` : '';
+        li.textContent = `${item.checked ? '✓ ' : ''}${amt}${item.name}`;
+        ul.appendChild(li);
+      }
+      shopSection.appendChild(ul);
+    }
+    printRoot.appendChild(shopSection);
+  }
+
+  document.body.appendChild(printRoot);
+  document.body.classList.add('printing');
+  const cleanup = () => {
+    document.body.classList.remove('printing');
+    if (printRoot.parentNode) printRoot.parentNode.removeChild(printRoot);
+    window.removeEventListener('afterprint', cleanup);
+  };
+  window.addEventListener('afterprint', cleanup);
+  window.focus();
+  setTimeout(() => window.print(), 50);
+  setTimeout(cleanup, 2000);
 }
 
 function renderMealsTab(menu) {
