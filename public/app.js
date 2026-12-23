@@ -125,7 +125,11 @@ async function api(path, { method = 'GET', body } = {}) {
     data = {};
   }
   if (!res.ok) {
-    const err = new Error((data && data.error) || `通信に失敗しました（${res.status}）`);
+    let message = (data && data.error) || `通信に失敗しました（${res.status}）`;
+    if (res.status >= 500 && !message.includes('もう一度お試しください')) {
+      message = `${message} 少し待ってから、もう一度お試しください。`;
+    }
+    const err = new Error(message);
     err.status = res.status;
     throw err;
   }
@@ -152,7 +156,9 @@ function renderError(message) {
     h('div', { class: 'empty-card error-card' },
       h('h2', { class: 'empty-title' }, '読み込めませんでした'),
       h('p', { class: 'empty-lead' }, message),
-      h('a', { class: 'btn btn-primary', href: '#/' }, '献立一覧へ戻る')),
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn btn-primary', type: 'button', onClick: () => route() }, 'もう一度読み込む'),
+        h('a', { class: 'btn btn-ghost', href: '#/' }, '献立一覧へ戻る'))),
   );
 }
 
