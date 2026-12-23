@@ -4,6 +4,7 @@
 import { createAccount, createSession, deleteSession, getUserBySession, SESSION_DAYS, verifyLogin } from './lib/accounts.js';
 import { createApiHandler, HttpError } from './lib/api.js';
 import { randomHex } from './lib/auth.js';
+import { isTransientDbError, withD1Retry } from './lib/d1-retry.js';
 import { createFeedback, listFeedback, openD1, getFeedback, setFeedbackIssue } from './lib/db-d1.js';
 import {
   createFeedbackLimiter,
@@ -142,7 +143,15 @@ function getCookie(request, name) {
   for (const part of (request.headers.get('cookie') || '').split(';')) {
     const trimmed = part.trim();
     const eq = trimmed.indexOf('=');
-    if (eq !== -1 && trimmed.slice(0, eq) === name) return decodeURIComponent(trimmed.slice(eq + 1));
+    if (eq !== -1 && trimmed.slice(0, eq) === name) {
+      const raw = trimmed.slice(eq + 1);
+      try {
+        return decodeURIComponent(raw);
+      } catch {
+        // 壊れたエンコードの Cookie でもリクエスト全体を 500 にしない
+        return raw;
+      }
+    }
   }
   return '';
 }
@@ -169,13 +178,17 @@ function htmlResponse(html, status = 200) {
   });
 }
 
+function errorSummary(err) {
+  return String(err?.message ?? err ?? '').slice(0, 300);
+}
+
 /** 管理者は「環境変数 ADMIN_EMAIL に一致する人」または「最初に作ったアカウント」 */
-async function isAdminUser(env, user) {
+async function isAdminUser(env, user, db) {
   if (!user) return false;
   const configured = String(env.ADMIN_EMAIL ?? '').trim().toLowerCase();
   if (configured && configured === String(user.username ?? '').trim().toLowerCase()) return true;
-  if (!env.DB) return false;
-  const row = await env.DB.prepare('SELECT MIN(id) AS firstId FROM users').first();
+  if (!db) return false;
+  const row = await db.prepare('SELECT MIN(id) AS firstId FROM users').first();
   return Boolean(row) && Number(row.firstId) === Number(user.id);
 }
 
@@ -188,7 +201,7 @@ async function handleFeedbackGet(request, url) {
   return response;
 }
 
-async function handleFeedbackPost(request, env, url, user) {
+async function handleFeedbackPost(request, env, url, user, db) {
   const form = await readForm(request);
   const values = buildFeedbackValues(form, url, request.headers.get('referer'));
   const visitor = getCookie(request, FEEDBACK_VISITOR_COOKIE);
@@ -197,14 +210,25 @@ async function handleFeedbackPost(request, env, url, user) {
     userId: user ? user.id : null,
     limiter: feedbackLimiter,
     saveFeedback: async (feedback, userId) => {
-      const saved = await createFeedback(env.DB, feedback, userId ?? null);
+      const saved = await createFeedback(db, feedback, userId ?? null);
       // GitHub issue 作成を試みる。トークンがない・失敗しても要望は保存済み
       if (env.GITHUB_TOKEN) {
         try {
           const issue = await createFeedbackIssue(saved, env.GITHUB_TOKEN, env.GITHUB_REPO || DEFAULT_GITHUB_REPO);
-          await setFeedbackIssue(env.DB, saved.id, issue.url);
-        } catch {
-          // issue 作成に失敗しても、要望は D1 に保存されている
+          try {
+            await setFeedbackIssue(db, saved.id, issue.url);
+          } catch (err) {
+            console.error(
+              '[worker] failed to save GitHub issue URL',
+              JSON.stringify({ feedbackId: saved.id, message: errorSummary(err) }),
+            );
+          }
+        } catch (err) {
+          // issue 作成に失敗しても、要望は D1 に保存されている。原因はログに残す
+          console.error(
+            '[worker] failed to create GitHub issue',
+            JSON.stringify({ feedbackId: saved.id, message: errorSummary(err) }),
+          );
         }
       }
       return saved;
@@ -437,7 +461,7 @@ function normalizeIdentifier(value) {
   return String(value ?? '').trim().toLowerCase();
 }
 
-async function handleSignup(request, env, url) {
+async function handleSignup(request, env, url, db) {
   const form = await readForm(request);
   const email = normalizeIdentifier(form.get('username'));
   const password = String(form.get('password') ?? '');
@@ -447,13 +471,13 @@ async function handleSignup(request, env, url) {
   if (password.length < 8 || password.length > 200) {
     return signupPage({ error: 'パスワードは8〜200文字で入力してください。', username: email });
   }
-  const result = await createAccount(env.DB, email, password);
+  const result = await createAccount(db, email, password);
   if (result.error) return signupPage({ error: result.error, username: email });
-  const token = await createSession(env.DB, result.user.id);
+  const token = await createSession(db, result.user.id);
   return redirect('/', {}, [sessionCookie(token, url), lastUsernameCookie(result.user.username, url)]);
 }
 
-async function handleLogin(request, env, url) {
+async function handleLogin(request, env, url, db) {
   const form = await readForm(request);
   const identifier = normalizeIdentifier(form.get('username'));
   const password = String(form.get('password') ?? '');
@@ -464,20 +488,20 @@ async function handleLogin(request, env, url) {
       username: identifier,
     });
   }
-  const user = await verifyLogin(env.DB, identifier, password);
+  const user = await verifyLogin(db, identifier, password);
   if (!user) {
     return loginPage({
       error: 'メールアドレスまたはパスワードが違います。メールアドレスとパスワードを確認して、もう一度入力してください。',
       username: identifier,
     });
   }
-  const token = await createSession(env.DB, user.id);
+  const token = await createSession(db, user.id);
   return redirect('/', {}, [sessionCookie(token, url), lastUsernameCookie(user.username, url)]);
 }
 
-async function handleLogout(request, env, url) {
+async function handleLogout(request, env, url, db) {
   const token = getCookie(request, SESSION_COOKIE);
-  await deleteSession(env.DB, token);
+  await deleteSession(db, token);
   // 最後にログインしたメールアドレスの Cookie は、次回の入力の手間を減らすため消さない
   return redirect('/login', {}, [clearSessionCookie(url)]);
 }
@@ -487,6 +511,7 @@ async function handleLogout(request, env, url) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    const db = withD1Retry(env.DB);
 
     try {
       verifyOrigin(request, url);
@@ -497,7 +522,7 @@ export default {
           if (request.method !== 'POST') {
             return withSecurityHeaders(new Response('Method Not Allowed', { status: 405, headers: { Allow: 'POST' } }));
           }
-          return withSecurityHeaders(await handleLogout(request, env, url));
+          return withSecurityHeaders(await handleLogout(request, env, url, db));
         }
         if (request.method === 'GET') {
           return withSecurityHeaders(
@@ -509,7 +534,7 @@ export default {
         if (request.method === 'POST') {
           verifyStateChangeFetch(request);
           return withSecurityHeaders(
-            path === '/login' ? await handleLogin(request, env, url) : await handleSignup(request, env, url),
+            path === '/login' ? await handleLogin(request, env, url, db) : await handleSignup(request, env, url, db),
           );
         }
         return withSecurityHeaders(
@@ -519,13 +544,13 @@ export default {
 
       if (path === '/feedback') {
         const token = getCookie(request, SESSION_COOKIE);
-        const feedbackUser = token && env.DB ? await getUserBySession(env.DB, token) : null;
+        const feedbackUser = token && db ? await getUserBySession(db, token) : null;
         if (request.method === 'GET' || request.method === 'HEAD') {
           return withSecurityHeaders(await handleFeedbackGet(request, url));
         }
         if (request.method === 'POST') {
           verifyStateChangeFetch(request);
-          return withSecurityHeaders(await handleFeedbackPost(request, env, url, feedbackUser));
+          return withSecurityHeaders(await handleFeedbackPost(request, env, url, feedbackUser, db));
         }
         return withSecurityHeaders(
           new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD, POST' } }),
@@ -533,7 +558,7 @@ export default {
       }
 
       const sessionToken = getCookie(request, SESSION_COOKIE);
-      const user = await getUserBySession(env.DB, sessionToken);
+      const user = await getUserBySession(db, sessionToken);
       if (!user) {
         if (path.startsWith('/api/')) return json({ error: 'ログインが必要です。' }, 401);
         return redirect('/login');
@@ -551,12 +576,12 @@ export default {
         if (request.method !== 'POST') {
           return finish(new Response('Method Not Allowed', { status: 405, headers: { Allow: 'POST' } }));
         }
-        if (!(await isAdminUser(env, user))) {
+        if (!(await isAdminUser(env, user, db))) {
           return finish(htmlResponse(renderForbiddenPage({ style: PAGE_STYLE }), 403));
         }
         await readForm(request);
         const id = Number(issueMatch[1]);
-        const entry = await getFeedback(env.DB, id);
+        const entry = await getFeedback(db, id);
         if (!entry) {
           return finish(new Response('Not Found', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' } }));
         }
@@ -565,9 +590,20 @@ export default {
         } else {
           try {
             const issue = await createFeedbackIssue(entry, env.GITHUB_TOKEN, env.GITHUB_REPO || DEFAULT_GITHUB_REPO);
-            await setFeedbackIssue(env.DB, id, issue.url);
-          } catch {
-            // issue 作成に失敗しても、一覧はそのまま返す
+            try {
+              await setFeedbackIssue(db, id, issue.url);
+            } catch (err) {
+              console.error(
+                '[worker] failed to save GitHub issue URL',
+                JSON.stringify({ feedbackId: id, message: errorSummary(err) }),
+              );
+            }
+          } catch (err) {
+            // issue 作成に失敗しても、一覧はそのまま返す。原因はログに残す
+            console.error(
+              '[worker] failed to create GitHub issue',
+              JSON.stringify({ feedbackId: id, message: errorSummary(err) }),
+            );
           }
         }
         return finish(redirect('/admin/feedback'));
@@ -579,18 +615,18 @@ export default {
             new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } }),
           );
         }
-        if (!(await isAdminUser(env, user))) {
+        if (!(await isAdminUser(env, user, db))) {
           return finish(htmlResponse(renderForbiddenPage({ style: PAGE_STYLE }), 403));
         }
-        const entries = await listFeedback(env.DB);
+        const entries = await listFeedback(db);
         return finish(htmlResponse(renderAdminFeedbackPage({ style: PAGE_STYLE, entries, username: user.username })));
       }
 
       if (path.startsWith('/api/')) {
         if (request.method !== 'GET' && request.method !== 'HEAD') verifyStateChangeFetch(request);
-        const admin = request.method === 'GET' && path === '/api/config' ? await isAdminUser(env, user) : false;
+        const admin = request.method === 'GET' && path === '/api/config' ? await isAdminUser(env, user, db) : false;
         const api = createApiHandler({
-          db: openD1(env.DB),
+          db: openD1(db),
           apiKey: env.OPENAI_API_KEY || '',
           model: env.OPENAI_MODEL || 'gpt-4o-mini',
           fetchImpl: fetch,
@@ -620,9 +656,26 @@ export default {
       return finish(await env.ASSETS.fetch(request));
     } catch (err) {
       const known = err instanceof HttpError || err instanceof PlanParseError;
-      const status = err instanceof HttpError ? err.status : err instanceof PlanParseError ? 400 : 500;
-      if (!known) console.error(err);
-      return json({ error: known ? err.message : 'サーバーでエラーが発生しました。' }, status);
+      const transient = !known && isTransientDbError(err);
+      const status = err instanceof HttpError ? err.status : err instanceof PlanParseError ? 400 : transient ? 503 : 500;
+      if (!known) {
+        // リクエスト本文・Cookie・ヘッダー・トークンなどは残さない
+        console.error(
+          '[worker] request failed',
+          JSON.stringify({
+            method: request.method,
+            path: url.pathname,
+            error: err?.name || 'Error',
+            message: errorSummary(err),
+          }),
+        );
+      }
+      const message = known
+        ? err.message
+        : transient
+          ? '一時的にデータベースに接続できませんでした。少し待ってから、もう一度お試しください。'
+          : 'サーバーでエラーが発生しました。少し待ってから、もう一度お試しください。';
+      return json({ error: message }, status);
     }
   },
 };
