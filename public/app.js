@@ -1,6 +1,7 @@
 // こんだて帖 — フロントエンド（依存なし・Vanilla JS）
 
 import { dayFixKey, getDayFixState } from './day-fix-state.js';
+import { getTermById, segmentText } from './cooking-terms.js';
 
 const app = document.getElementById('app');
 const dialog = document.getElementById('recipeDialog');
@@ -1153,6 +1154,138 @@ function emptyMealRow(type) {
       h('span', { class: 'meal-arrow', 'aria-hidden': 'true' }, '')));
 }
 
+// ---------- 料理用語のリンクと解説（ツールチップ） ----------
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+let termPopover = null;
+let termPopoverAnchor = null;
+
+function svgNode(shape) {
+  const node = document.createElementNS(SVG_NS, shape.tag);
+  for (const [key, value] of Object.entries(shape)) {
+    if (key === 'tag' || key === 'children' || value == null) continue;
+    node.setAttribute(key, String(value));
+  }
+  if (Array.isArray(shape.children)) {
+    for (const child of shape.children) node.appendChild(svgNode(child));
+  }
+  return node;
+}
+
+function termFigure(term) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 96 72');
+  svg.setAttribute('class', 'term-figure');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  const shapes = term && term.figure && Array.isArray(term.figure.shapes) ? term.figure.shapes : [];
+  for (const shape of shapes) svg.appendChild(svgNode(shape));
+  return svg;
+}
+
+/** 本文の文字列を、用語だけ押せるボタンにして返す（HTML は組み立てない） */
+function termTextNodes(text) {
+  if (typeof text !== 'string') return text;
+  return segmentText(text).map((segment) => {
+    if (segment.type !== 'term') return segment.text;
+    return h('button', {
+      class: 'term-link',
+      type: 'button',
+      'data-term-id': segment.termId,
+      'aria-haspopup': 'dialog',
+      'aria-expanded': 'false',
+      onClick: (event) => openTermPopover(segment.termId, event.currentTarget),
+    }, segment.text);
+  });
+}
+
+function closeTermPopover({ restoreFocus = false } = {}) {
+  if (!termPopover) return;
+  const anchor = termPopoverAnchor;
+  termPopover.remove();
+  termPopover = null;
+  termPopoverAnchor = null;
+  if (anchor && anchor.isConnected) {
+    anchor.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) anchor.focus({ preventScroll: true });
+  }
+}
+
+/** 画面の外にはみ出さないように置く（上に置けないときは下に出す） */
+function placeTermPopover(popover, anchor) {
+  const margin = 10;
+  const rect = anchor.getBoundingClientRect();
+  const width = popover.offsetWidth;
+  const height = popover.offsetHeight;
+  let left = rect.left + rect.width / 2 - width / 2;
+  left = Math.min(Math.max(margin, left), Math.max(margin, window.innerWidth - width - margin));
+  let top = rect.top - height - 8;
+  if (top < margin) top = rect.bottom + 8;
+  if (top + height > window.innerHeight - margin) {
+    top = Math.max(margin, window.innerHeight - height - margin);
+  }
+  popover.style.left = `${Math.round(left)}px`;
+  popover.style.top = `${Math.round(top)}px`;
+}
+
+function openTermPopover(termId, anchor) {
+  if (termPopover && termPopoverAnchor === anchor) {
+    closeTermPopover({ restoreFocus: true });
+    return;
+  }
+  closeTermPopover();
+  const term = getTermById(termId);
+  if (!term) return;
+  const popover = h('div', {
+    class: 'term-popover',
+    role: 'dialog',
+    'aria-modal': 'false',
+    'aria-label': `${term.term}の解説`,
+  },
+  h('div', { class: 'term-popover-head' },
+    h('strong', { class: 'term-popover-title' }, term.term),
+    h('button', {
+      class: 'term-popover-close',
+      type: 'button',
+      'aria-label': '解説を閉じる',
+      onClick: () => closeTermPopover({ restoreFocus: true }),
+    }, '×')),
+  h('div', { class: 'term-popover-figure' }, termFigure(term)),
+  term.summary ? h('p', { class: 'term-popover-summary' }, term.summary) : null,
+  h('ul', { class: 'term-popover-list' }, (term.description || []).map((line) => h('li', {}, line))));
+  // レシピは <dialog> で開くため、解説も同じ dialog の中に置かないと隠れる
+  (dialog.open ? dialog : document.body).appendChild(popover);
+  termPopover = popover;
+  termPopoverAnchor = anchor;
+  anchor.setAttribute('aria-expanded', 'true');
+  placeTermPopover(popover, anchor);
+  popover.querySelector('.term-popover-close')?.focus({ preventScroll: true });
+}
+
+// 別の場所を押す・Escape・スクロールで閉じる
+window.addEventListener('keydown', (event) => {
+  if (!termPopover || event.key !== 'Escape') return;
+  event.preventDefault();
+  event.stopPropagation();
+  closeTermPopover({ restoreFocus: true });
+}, true);
+
+document.addEventListener('pointerdown', (event) => {
+  if (!termPopover) return;
+  const target = event.target;
+  if (termPopover.contains(target)) return;
+  if (target instanceof Element && target.closest('.term-link')) return;
+  closeTermPopover();
+});
+
+document.addEventListener('scroll', () => {
+  if (termPopover) closeTermPopover();
+}, true);
+
+window.addEventListener('resize', () => closeTermPopover());
+
+dialog.addEventListener('close', () => closeTermPopover());
+
 function openRecipe(meal, day) {
   const recipe = meal.recipe && typeof meal.recipe === 'object' ? meal.recipe : {};
   const ingredients = Array.isArray(recipe.ingredients) ? recipe.ingredients.filter((ing) => ing && ing.name) : [];
@@ -1191,22 +1324,22 @@ function openRecipe(meal, day) {
     if (prep.length > 0) {
       bodyChildren.push(h('section', { class: 'dialog-section' },
         h('h3', {}, '下ごしらえ'),
-        h('ul', { class: 'tips-list prep-list' }, prep.map((item) => h('li', {}, item)))));
+        h('ul', { class: 'tips-list prep-list' }, prep.map((item) => h('li', {}, termTextNodes(item))))));
     }
     if (steps.length > 0) {
       bodyChildren.push(h('section', { class: 'dialog-section' },
         h('h3', {}, '作り方'),
-        h('ol', { class: 'steps' }, steps.map((step) => h('li', {}, step)))));
+        h('ol', { class: 'steps' }, steps.map((step) => h('li', {}, termTextNodes(step))))));
     }
     if (tips.length > 0) {
       bodyChildren.push(h('section', { class: 'dialog-section' },
         h('h3', {}, 'コツ・失敗しにくい点'),
-        h('ul', { class: 'tips-list' }, tips.map((tip) => h('li', {}, tip)))));
+        h('ul', { class: 'tips-list' }, tips.map((tip) => h('li', {}, termTextNodes(tip))))));
     }
     if (makeAhead) {
       bodyChildren.push(h('section', { class: 'dialog-section' },
         h('h3', {}, '作り置き・保存'),
-        h('p', { class: 'make-ahead' }, makeAhead)));
+        h('p', { class: 'make-ahead' }, termTextNodes(makeAhead))));
     }
     if (ingredients.length === 0) bodyChildren.push(h('p', { class: 'muted-text' }, '材料の登録はありません。'));
     if (steps.length === 0) bodyChildren.push(h('p', { class: 'muted-text' }, '作り方の登録はありません。'));
