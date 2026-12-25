@@ -152,14 +152,26 @@ test('d1-retry: 一時エラーだけ再試行し、制約違反などは再試�
       prepare: () => flaky,
       async batch() {
         batchCalls += 1;
-        if (batchCalls === 1) throw new Error('D1_ERROR: database is locked: SQLITE_BUSY');
-        return [{ meta: { changes: 1 } }];
+        // D1側ではコミット済みだが応答だけ失われた状態を模擬する。
+        throw new Error('D1_ERROR: database is locked: SQLITE_BUSY');
       },
     },
     { retries: 1, delayMs: 0 },
   );
-  assert.deepEqual(await batchD1.batch([]), [{ meta: { changes: 1 } }]);
-  assert.equal(batchCalls, 2);
+  await assert.rejects(() => batchD1.batch([]), /SQLITE_BUSY/);
+  assert.equal(batchCalls, 1, '曖昧な失敗後にbatchを再実行しない');
+
+  let runCalls = 0;
+  const writeStatement = {
+    bind() { return writeStatement; },
+    async run() {
+      runCalls += 1;
+      throw new Error('D1_ERROR: Network connection lost.');
+    },
+  };
+  const writeD1 = withD1Retry({ prepare: () => writeStatement }, { retries: 3, delayMs: 0 });
+  await assert.rejects(() => writeD1.prepare('INSERT').bind().run(), /Network connection lost/);
+  assert.equal(runCalls, 1, '書き込みは一時エラーでも再試行しない');
 
   let constraintCalls = 0;
   const constraintStatement = {
