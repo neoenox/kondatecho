@@ -1413,6 +1413,7 @@ button.meal-btn:hover .meal-arrow {
 }
 
 .dialog-head-main {
+  flex: 1 1 auto;
   min-width: 0;
 }
 
@@ -1835,6 +1836,46 @@ button.meal-btn:hover .meal-arrow {
 
   .dialog-head {
     padding: 18px 18px 14px;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 12px;
+  }
+
+  /* 1段目に日付ラベルと操作ボタン、2段目に料理名を全幅で置く */
+  .dialog-head-main {
+    display: contents;
+  }
+
+  .dialog-kicker {
+    order: 1;
+    flex: 1 1 auto;
+    min-width: 0;
+    margin-bottom: 0;
+  }
+
+  .dialog-head-actions {
+    order: 2;
+    margin-left: auto;
+    max-width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .dialog-head > .dialog-close {
+    order: 2;
+    margin-left: auto;
+  }
+
+  .dialog-title {
+    order: 3;
+    flex: 1 1 100%;
+    line-height: 1.4;
+  }
+
+  .dialog-chips {
+    order: 4;
+    flex: 1 1 100%;
+    margin-top: 0;
   }
 
   .dialog-body {
