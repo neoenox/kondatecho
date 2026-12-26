@@ -46,7 +46,7 @@ const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_FORM_BYTES = 64 * 1024;
 const ALLOWED_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1']);
 // ローカル版は単一ユーザーなので、要望の連投制限は1つのキーで数える
-const localFeedbackLimiter = createFeedbackLimiter({ max: 5, windowMs: 10 * 60 * 1000 });
+export const localFeedbackLimiter = createFeedbackLimiter({ max: 5, windowMs: 10 * 60 * 1000 });
 
 function hostnameOf(host) {
   const value = String(host ?? '').trim().toLowerCase();
@@ -242,6 +242,7 @@ export function createApp({
           style: PAGE_STYLE,
           getVisitorId: () => null,
           newVisitorCookie: () => null,
+          anonymousKey: 'local',
         });
         sendHtml(res, result.status, result.html);
         return;

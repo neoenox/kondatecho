@@ -1006,7 +1006,7 @@ function printMenu(menu) {
       const mealBlock = document.createElement('div');
       mealBlock.className = 'print-meal';
       const mealName = document.createElement('h3');
-      mealName.textContent = `${meal.type}  ${meal.name}`;
+      mealName.textContent = `${MEAL_FULL[meal.type] || meal.type}  ${meal.name}`;
       mealBlock.appendChild(mealName);
       if (meal.recipe && meal.recipe.servings) {
         const serv = document.createElement('p');
@@ -1022,8 +1022,9 @@ function printMenu(menu) {
         const ul = document.createElement('ul');
         for (const ing of meal.recipe.ingredients) {
           const li = document.createElement('li');
-          const amt = ing.amount != null && ing.amount !== '' ? `${ing.amount}${ing.unit ? ' ' + ing.unit : ''} ` : '';
-          li.textContent = `${amt}${ing.name}`;
+          // 保存済みの材料は quantity に「200g」のように単位込みで入っている
+          const qty = ing.quantity ?? (ing.amount != null && ing.amount !== '' ? `${ing.amount}${ing.unit ? ' ' + ing.unit : ''}` : '');
+          li.textContent = `${qty ? `${qty} ` : ''}${ing.name}`;
           ul.appendChild(li);
         }
         mealBlock.appendChild(ul);
@@ -1066,8 +1067,8 @@ function printMenu(menu) {
       const ul = document.createElement('ul');
       for (const item of items) {
         const li = document.createElement('li');
-        const amt = item.amount != null && item.amount !== '' ? `${item.amount}${item.unit ? ' ' + item.unit : ''} ` : '';
-        li.textContent = `${item.checked ? '✓ ' : ''}${amt}${item.name}`;
+        const qty = item.quantity ?? (item.amount != null && item.amount !== '' ? `${item.amount}${item.unit ? ' ' + item.unit : ''}` : '');
+        li.textContent = `${item.checked ? '✓ ' : ''}${qty ? `${qty} ` : ''}${item.name}`;
         ul.appendChild(li);
       }
       shopSection.appendChild(ul);
