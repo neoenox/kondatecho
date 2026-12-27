@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { createApiHandler, HttpError } from './lib/api.js';
+import { isTransientDbError } from './lib/d1-retry.js';
 import {
   createFeedback,
   createMenu,
@@ -36,6 +37,8 @@ const STATIC_FILES = {
   '/': { file: 'index.html', type: 'text/html; charset=utf-8' },
   '/index.html': { file: 'index.html', type: 'text/html; charset=utf-8' },
   '/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
+  '/day-fix-state.js': { file: 'day-fix-state.js', type: 'text/javascript; charset=utf-8' },
+  '/cooking-terms.js': { file: 'cooking-terms.js', type: 'text/javascript; charset=utf-8' },
   '/style.css': { file: 'style.css', type: 'text/css; charset=utf-8' },
 };
 
@@ -295,13 +298,35 @@ export function createApp({
   const server = http.createServer((req, res) => {
     handle(req, res).catch((err) => {
       const known = err instanceof HttpError || err instanceof PlanParseError;
-      const status = err instanceof HttpError ? err.status : err instanceof PlanParseError ? 400 : 500;
-      if (!known) console.error(err);
+      const transient = !known && isTransientDbError(err);
+      const status = err instanceof HttpError ? err.status : err instanceof PlanParseError ? 400 : transient ? 503 : 500;
+      if (!known) {
+        let path = '';
+        try {
+          path = new URL(req.url || '/', 'http://localhost').pathname;
+        } catch {
+          path = '';
+        }
+        console.error(
+          '[server] request failed',
+          JSON.stringify({
+            method: req.method,
+            path,
+            error: err?.name || 'Error',
+            message: String(err?.message ?? err).slice(0, 300),
+          }),
+        );
+      }
       if (res.headersSent) {
         res.end();
         return;
       }
-      sendJson(res, status, { error: known ? err.message : 'サーバーでエラーが発生しました。' });
+      const message = known
+        ? err.message
+        : transient
+          ? '一時的にデータベースに接続できませんでした。少し待ってから、もう一度お試しください。'
+          : 'サーバーでエラーが発生しました。少し待ってから、もう一度お試しください。';
+      sendJson(res, status, { error: message });
     });
   });
 
