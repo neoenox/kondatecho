@@ -13,7 +13,7 @@ import {
   renderThanksPage,
 } from '../lib/feedback.js';
 import { PAGE_STYLE } from '../worker.js';
-import worker, { feedbackLimiter } from '../worker.js';
+import worker from '../worker.js';
 import { createApp } from '../server.js';
 
 // ---------- 入力チェック・連投制限 ----------
@@ -35,15 +35,26 @@ test('feedback: 種類・本文をチェックし、名前と連絡先は空で�
   assert.throws(() => normalizeFeedbackInput({ kind: 'bug', body: 'x', name: 'a'.repeat(101) }), /お名前は100文字以内/);
 });
 
-test('feedback: 連投制限は同じキーで max 回までで、時間が過ぎると戻る', () => {
+test('feedback: 連投制限は同じキーで max 回までで、時間が過ぎると戻る', async () => {
   let now = 1000;
   const limiter = createFeedbackLimiter({ max: 2, windowMs: 1000, now: () => now });
-  assert.equal(limiter.hit('a'), true);
-  assert.equal(limiter.hit('a'), true);
-  assert.equal(limiter.hit('a'), false);
-  assert.equal(limiter.hit('b'), true);
+  assert.equal(await limiter.hit('a'), true);
+  assert.equal(await limiter.hit('a'), true);
+  assert.equal(await limiter.hit('a'), false);
+  assert.equal(await limiter.hit('b'), true);
   now += 1001;
-  assert.equal(limiter.hit('a'), true);
+  assert.equal(await limiter.hit('a'), true);
+});
+
+test('feedback: d1 を渡した連投制限は別インスタンスでも同じカウンタを使う', async () => {
+  const d1 = makeD1();
+  const limiterA = createFeedbackLimiter({ max: 2, windowMs: 60 * 1000, d1 });
+  const limiterB = createFeedbackLimiter({ max: 2, windowMs: 60 * 1000, d1 });
+  assert.equal(await limiterA.hit('k'), true);
+  assert.equal(await limiterA.hit('k'), true);
+  assert.equal(await limiterA.hit('k'), false);
+  // limiterB は limiterA と同じ D1 カウンタを見るので、まだ制限される
+  assert.equal(await limiterB.hit('k'), false);
 });
 
 test('feedback: 画面はやさしい日本語で、送信中の二重送信を止める', () => {
@@ -84,6 +95,11 @@ function makeD1() {
       user_id INTEGER NOT NULL,
       created_at TEXT NOT NULL,
       expires_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS rate_limit (
+      key TEXT PRIMARY KEY,
+      count INTEGER NOT NULL DEFAULT 0,
+      window_start INTEGER NOT NULL
     );
   `);
   const prepare = (sql) => {
@@ -142,7 +158,6 @@ function postFeedback(fields, headers = {}) {
 }
 
 test('worker: 要望フォームはログインなしで開け、送信元のページを添えて保存する', async () => {
-  feedbackLimiter.reset();
   const d1 = makeD1();
   const getRes = await worker.fetch(new Request('https://kondatecho.example/feedback?page=' + encodeURIComponent('こんだて帖: 新しい献立')), { DB: d1 });
   assert.equal(getRes.status, 200);
@@ -172,7 +187,6 @@ test('worker: 要望フォームはログインなしで開け、送信元のペ
 });
 
 test('worker: 本文が空なら保存せず、やさしいエラーを返す', async () => {
-  feedbackLimiter.reset();
   const d1 = makeD1();
   const res = await worker.fetch(
     postFeedback({ kind: 'request', body: '   ' }, { cookie: 'kondatecho_feedback_visitor=empty' }),
@@ -185,7 +199,6 @@ test('worker: 本文が空なら保存せず、やさしいエラーを返す', 
 });
 
 test('worker: 同じ相手からの連投は10分間に5件まで', async () => {
-  feedbackLimiter.reset();
   const d1 = makeD1();
   const cookie = 'kondatecho_feedback_visitor=burst';
   for (let i = 0; i < 5; i += 1) {
@@ -196,11 +209,9 @@ test('worker: 同じ相手からの連投は10分間に5件まで', async () => 
   assert.equal(blocked.status, 429);
   assert.match(await blocked.text(), /短い間に何度も送信できません/);
   assert.equal(d1.sqlite.prepare('SELECT COUNT(*) AS n FROM feedback').get().n, 5);
-  feedbackLimiter.reset();
 });
 
 test('worker: ログイン中の送信は user_id を残す', async () => {
-  feedbackLimiter.reset();
   const d1 = makeD1();
   const token = await addUserWithSession(d1, 1, 'hanako@example.com');
   const res = await worker.fetch(
@@ -217,7 +228,7 @@ test('worker: ログイン中の送信は user_id を残す', async () => {
   assert.equal(row.userId, 1);
 });
 
-test('worker: 要望一覧は管理者（最初のアカウント）だけが読める', async () => {
+test('worker: 要望一覧は ADMIN_EMAIL に一致するアカウントだけが読める', async () => {
   const d1 = makeD1();
   const adminToken = await addUserWithSession(d1, 1, 'admin@example.com');
   const otherToken = await addUserWithSession(d1, 2, 'other@example.com');
@@ -238,10 +249,18 @@ test('worker: 要望一覧は管理者（最初のアカウント）だけが読
   assert.equal(forbidden.status, 403);
   assert.match(await forbidden.text(), /管理者だけが見られます/);
 
-  // 最初のアカウントは見られる
-  const ok = await worker.fetch(
+  // ADMIN_EMAIL 未設定のとき、最初のアカウントでも管理者にはならない
+  const firstNotAdmin = await worker.fetch(
     new Request('https://kondatecho.example/admin/feedback', { headers: { cookie: `kondatecho_session=${adminToken}` } }),
     { DB: d1 },
+  );
+  assert.equal(firstNotAdmin.status, 403);
+  assert.match(await firstNotAdmin.text(), /管理者だけが見られます/);
+
+  // ADMIN_EMAIL に一致するアカウントは見られる
+  const ok = await worker.fetch(
+    new Request('https://kondatecho.example/admin/feedback', { headers: { cookie: `kondatecho_session=${adminToken}` } }),
+    { DB: d1, ADMIN_EMAIL: 'admin@example.com' },
   );
   assert.equal(ok.status, 200);
   const html = await ok.text();
@@ -259,7 +278,7 @@ test('worker: 要望一覧は管理者（最初のアカウント）だけが読
   // アプリの設定にも管理者かどうかが入る
   const config = await worker.fetch(
     new Request('https://kondatecho.example/api/config', { headers: { cookie: `kondatecho_session=${adminToken}` } }),
-    { DB: d1 },
+    { DB: d1, ADMIN_EMAIL: 'admin@example.com' },
   );
   assert.equal((await config.json()).admin, true);
 });
@@ -365,7 +384,6 @@ test('github: createFeedbackIssue は GitHub API に issue を作る（モック
 });
 
 test('worker: GITHUB_TOKEN があれば送信時に GitHub issue を作る', async () => {
-  feedbackLimiter.reset();
   const d1 = makeD1();
   const calls = [];
   const restore = await mockGitHubFetch(calls);
@@ -385,8 +403,30 @@ test('worker: GITHUB_TOKEN があれば送信時に GitHub issue を作る', asy
   }
 });
 
+test('worker: GitHub issue の自動作成は送信者ごとに 1 件 / 10 分で制限される', async () => {
+  const d1 = makeD1();
+  const calls = [];
+  const restore = await mockGitHubFetch(calls);
+  try {
+    const postOne = (body) => worker.fetch(
+      postFeedback({ kind: 'request', body }, {}),
+      { DB: d1, GITHUB_TOKEN: 'tok' },
+    );
+    const first = await postOne('1つ目');
+    assert.equal(first.status, 200);
+    const second = await postOne('2つ目');
+    assert.equal(second.status, 200);
+    assert.equal(calls.length, 1);
+    const rows = d1.sqlite.prepare('SELECT issue_url AS issueUrl FROM feedback').all();
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].issueUrl, 'https://github.com/neoenox/kondatecho/issues/1');
+    assert.equal(rows[1].issueUrl, null);
+  } finally {
+    restore();
+  }
+});
+
 test('worker: GITHUB_TOKEN が無いときは issue を作らない（要望は保存される）', async () => {
-  feedbackLimiter.reset();
   const d1 = makeD1();
   const res = await worker.fetch(
     postFeedback({ kind: 'request', body: '買い物リストを変えたい', name: '', contact: '', page: '献立一覧' }, {}),
@@ -399,7 +439,6 @@ test('worker: GITHUB_TOKEN が無いときは issue を作らない（要望は�
 });
 
 test('worker: GitHub API が失敗しても要望は保存され、thanks 画面で終わる', async () => {
-  feedbackLimiter.reset();
   const d1 = makeD1();
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response('server error', { status: 500 });
@@ -421,7 +460,7 @@ test('worker: 管理者一覧は issue 未作成の印と言うボタンを見�
   const { d1, token } = await setupAdminFeedback();
   const res = await worker.fetch(
     new Request('https://kondatecho.example/admin/feedback', { headers: { cookie: `kondatecho_session=${token}` } }),
-    { DB: d1 },
+    { DB: d1, ADMIN_EMAIL: 'admin@example.com' },
   );
   assert.equal(res.status, 200);
   const html = await res.text();
@@ -435,7 +474,7 @@ test('worker: issue 作成済みの要望はリンクと言うボタンを見せ
   d1.sqlite.prepare('UPDATE feedback SET issue_url = ? WHERE id = 1').run('https://github.com/neoenox/kondatecho/issues/3');
   const res = await worker.fetch(
     new Request('https://kondatecho.example/admin/feedback', { headers: { cookie: `kondatecho_session=${token}` } }),
-    { DB: d1 },
+    { DB: d1, ADMIN_EMAIL: 'admin@example.com' },
   );
   assert.equal(res.status, 200);
   const html = await res.text();
@@ -455,7 +494,7 @@ test('worker: 管理者の一覧から issue を作るボタンで GitHub issue 
         method: 'POST',
         headers: { cookie: `kondatecho_session=${token}` },
       }),
-      { DB: d1, GITHUB_TOKEN: 'tok' },
+      { DB: d1, ADMIN_EMAIL: 'admin@example.com', GITHUB_TOKEN: 'tok' },
     );
     assert.equal(res.status, 302);
     assert.equal(res.headers.get('location'), '/admin/feedback');
@@ -475,7 +514,7 @@ test('worker: すでに issue がある場合は issue ボタンでは作らな�
       method: 'POST',
       headers: { cookie: `kondatecho_session=${token}` },
     }),
-    { DB: d1, GITHUB_TOKEN: 'tok' },
+    { DB: d1, ADMIN_EMAIL: 'admin@example.com', GITHUB_TOKEN: 'tok' },
   );
   assert.equal(res.status, 302);
   const rows = d1.sqlite.prepare('SELECT issue_url AS issueUrl FROM feedback').all();
@@ -491,10 +530,10 @@ test('worker: 再送ボタンで issue を再作成できる', async () => {
       method: 'POST',
       headers: { cookie: `kondatecho_session=${token}` },
     });
-    const first = await worker.fetch(post('/admin/feedback/1/issue'), { DB: d1, GITHUB_TOKEN: 'tok' });
+    const first = await worker.fetch(post('/admin/feedback/1/issue'), { DB: d1, ADMIN_EMAIL: 'admin@example.com', GITHUB_TOKEN: 'tok' });
     assert.equal(first.status, 302);
     assert.equal(calls.length, 1);
-    const res = await worker.fetch(post('/admin/feedback/1/resend'), { DB: d1, GITHUB_TOKEN: 'tok' });
+    const res = await worker.fetch(post('/admin/feedback/1/resend'), { DB: d1, ADMIN_EMAIL: 'admin@example.com', GITHUB_TOKEN: 'tok' });
     assert.equal(res.status, 302);
     assert.equal(calls.length, 2);
     const rows = d1.sqlite.prepare('SELECT issue_url AS issueUrl FROM feedback').all();
@@ -516,17 +555,46 @@ test('db: getFeedback / setFeedbackIssue で issue URL を保存・取得でき�
   assert.equal(list[0].issueUrl, 'https://github.com/neoenox/kondatecho/issues/1');
 });
 
-test('worker: Cookie のない匿名送信者は共有カウンターを使わない', async () => {
-  feedbackLimiter.reset();
+test('worker: Cookie も IP もない匿名送信者は共通カウンターで制限される', async () => {
   const d1 = makeD1();
-  // Cookie なしで 6 件送っても、それぞれ固有キーなので全て成功する
-  for (let i = 0; i < 6; i += 1) {
+  // Cookie も IP もないリクエストは共通キーで制限される
+  for (let i = 0; i < 5; i += 1) {
     const res = await worker.fetch(
       postFeedback({ kind: 'other', body: `cookieless ${i}` }, {}),
       { DB: d1 },
     );
     assert.equal(res.status, 200, `cookieless ${i}`);
   }
-  assert.equal(d1.sqlite.prepare('SELECT COUNT(*) AS n FROM feedback').get().n, 6);
-  feedbackLimiter.reset();
+  const blocked = await worker.fetch(
+    postFeedback({ kind: 'other', body: '6件目' }, {}),
+    { DB: d1 },
+  );
+  assert.equal(blocked.status, 429);
+  assert.match(await blocked.text(), /短い間に何度も送信できません/);
+  assert.equal(d1.sqlite.prepare('SELECT COUNT(*) AS n FROM feedback').get().n, 5);
+});
+
+test('worker: IP が違えば匿名の連投制限は別々に効く', async () => {
+  const d1 = makeD1();
+  const ipA = '1.2.3.4';
+  const ipB = '5.6.7.8';
+  // IP A は 5 件まで
+  for (let i = 0; i < 5; i += 1) {
+    const res = await worker.fetch(
+      postFeedback({ kind: 'other', body: `ipA ${i}` }, { 'cf-connecting-ip': ipA }),
+      { DB: d1 },
+    );
+    assert.equal(res.status, 200, `ipA ${i}`);
+  }
+  const blockedA = await worker.fetch(
+    postFeedback({ kind: 'other', body: 'ipA 6件目' }, { 'cf-connecting-ip': ipA }),
+    { DB: d1 },
+  );
+  assert.equal(blockedA.status, 429);
+  // IP B は別のカウンターなので 1 件送れる
+  const resB = await worker.fetch(
+    postFeedback({ kind: 'other', body: 'ipB 1件目' }, { 'cf-connecting-ip': ipB }),
+    { DB: d1 },
+  );
+  assert.equal(resB.status, 200);
 });

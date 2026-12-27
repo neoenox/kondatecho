@@ -238,6 +238,7 @@ export function createApp({
           },
           style: PAGE_STYLE,
           getVisitorId: () => null,
+          getClientIp: () => req.socket.remoteAddress || null,
           newVisitorCookie: () => null,
         });
         sendHtml(res, result.status, result.html);
