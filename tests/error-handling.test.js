@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { sha256Hex } from '../lib/auth.js';
 import { openDb } from '../lib/db.js';
 import { isTransientDbError, withD1Retry } from '../lib/d1-retry.js';
-import worker, { feedbackLimiter } from '../worker.js';
+import worker from '../worker.js';
 import { createApp } from '../server.js';
 
 // ---------- テスト用の D1 もどき（指定した SQL を決まった回数だけ失敗させられる） ----------
@@ -26,6 +26,11 @@ function makeD1() {
       user_id INTEGER NOT NULL,
       created_at TEXT NOT NULL,
       expires_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS rate_limit (
+      key TEXT PRIMARY KEY,
+      count INTEGER NOT NULL DEFAULT 0,
+      window_start INTEGER NOT NULL
     );
   `);
   const state = {
@@ -302,7 +307,6 @@ function postFeedback(fields) {
 }
 
 test('worker: GitHub issue の作成に失敗しても要望は保存し、機密情報なしでログを残す', async () => {
-  feedbackLimiter.reset();
   const d1 = makeD1();
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response('server error', { status: 500 });
@@ -332,6 +336,5 @@ test('worker: GitHub issue の作成に失敗しても要望は保存し、機�
   } finally {
     capture.restore();
     globalThis.fetch = originalFetch;
-    feedbackLimiter.reset();
-  }
+    }
 });

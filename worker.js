@@ -9,6 +9,7 @@ import { createFeedback, listFeedback, openD1, getFeedback, setFeedbackIssue } f
 import {
   createFeedbackLimiter,
   buildFeedbackValues,
+  feedbackLimitKey,
   pageParamFromUrl,
   renderAdminFeedbackPage,
   renderFeedbackPage,
@@ -30,10 +31,33 @@ const FEEDBACK_VISITOR_MAX_AGE = 24 * 60 * 60;
 
 // アイソレート内で共有する同時生成カウンター（無料枠でも OpenAI の連打を抑える）
 const generationCounter = { active: 0 };
-// 要望フォームの軽い連投制限（テストから初期化できるように公開する）
-export const feedbackLimiter = createFeedbackLimiter({ max: 5, windowMs: 10 * 60 * 1000 });
-// ログインの総当たりを抑える制限（ユーザー名ごとに 10 回 / 15 分）
-export const loginLimiter = createFeedbackLimiter({ max: 10, windowMs: 15 * 60 * 1000 });
+// 連投制限は env.DB（D1）に紐づくカウンタで共有する（複数 Worker インスタンス間で有効）。
+// DB がない場合はメモリの制限で動く。
+const limitersCache = new WeakMap();
+
+// DB がない場合（ローカルテストなど）はメモリの制限をそのまま使う
+const memoryLimiters = {
+  feedbackLimiter: createFeedbackLimiter({ max: 5, windowMs: 10 * 60 * 1000 }),
+  loginLimiter: createFeedbackLimiter({ max: 10, windowMs: 15 * 60 * 1000 }),
+  issueCreationLimiter: createFeedbackLimiter({ max: 1, windowMs: 10 * 60 * 1000 }),
+};
+
+function limitersFor(env) {
+  const db = env && env.DB;
+  if (!db) {
+    return memoryLimiters;
+  }
+  let limiters = limitersCache.get(db);
+  if (!limiters) {
+    limiters = {
+      feedbackLimiter: createFeedbackLimiter({ max: 5, windowMs: 10 * 60 * 1000, d1: db }),
+      loginLimiter: createFeedbackLimiter({ max: 10, windowMs: 15 * 60 * 1000, d1: db }),
+      issueCreationLimiter: createFeedbackLimiter({ max: 1, windowMs: 10 * 60 * 1000, d1: db, namespace: 'issue' }),
+    };
+    limitersCache.set(db, limiters);
+  }
+  return limiters;
+}
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -130,6 +154,17 @@ function verifyOrigin(request, url) {
   if (origin !== url.origin) throw new HttpError(403, '許可されていないOriginです。');
 }
 
+/** リクエストからクライアントIPを取り出す（Cloudflare の proxy ヘッダーを順に見る） */
+function clientIpOf(request) {
+  for (const name of ['cf-connecting-ip', 'x-forwarded-for', 'x-real-ip']) {
+    const value = request.headers.get(name);
+    if (!value) continue;
+    const ip = value.split(',')[0].trim();
+    if (ip) return ip;
+  }
+  return null;
+}
+
 function verifyStateChangeFetch(request) {
   const site = request.headers.get('sec-fetch-site');
   if (site !== null && site !== 'same-origin' && site !== 'none') {
@@ -182,14 +217,12 @@ function errorSummary(err) {
   return String(err?.message ?? err ?? '').slice(0, 300);
 }
 
-/** 管理者は「環境変数 ADMIN_EMAIL に一致する人」または「最初に作ったアカウント」 */
-async function isAdminUser(env, user, db) {
+/** 管理者は環境変数 ADMIN_EMAIL に一致する人だけ（最初のアカウントでは自動ではならない） */
+async function isAdminUser(env, user) {
   if (!user) return false;
   const configured = String(env.ADMIN_EMAIL ?? '').trim().toLowerCase();
-  if (configured && configured === String(user.username ?? '').trim().toLowerCase()) return true;
-  if (!db) return false;
-  const row = await db.prepare('SELECT MIN(id) AS firstId FROM users').first();
-  return Boolean(row) && Number(row.firstId) === Number(user.id);
+  if (!configured) return false;
+  return configured === String(user.username ?? '').trim().toLowerCase();
 }
 
 async function handleFeedbackGet(request, url) {
@@ -205,36 +238,43 @@ async function handleFeedbackPost(request, env, url, user, db) {
   const form = await readForm(request);
   const values = buildFeedbackValues(form, url, request.headers.get('referer'));
   const visitor = getCookie(request, FEEDBACK_VISITOR_COOKIE);
+  const clientIp = clientIpOf(request);
+  const limiters = limitersFor(env);
   const result = await submitFeedbackForm({
     values,
     userId: user ? user.id : null,
-    limiter: feedbackLimiter,
+    limiter: limiters.feedbackLimiter,
     saveFeedback: async (feedback, userId) => {
       const saved = await createFeedback(db, feedback, userId ?? null);
       // GitHub issue 作成を試みる。トークンがない・失敗しても要望は保存済み
+      // 連投で大量に作られないよう、送信者ごとの別制限でも守る
       if (env.GITHUB_TOKEN) {
-        try {
-          const issue = await createFeedbackIssue(saved, env.GITHUB_TOKEN, env.GITHUB_REPO || DEFAULT_GITHUB_REPO);
+        const issueKey = feedbackLimitKey({ userId: userId ?? null, visitorId: visitor, clientIp });
+        if (await limiters.issueCreationLimiter.hit(issueKey)) {
           try {
-            await setFeedbackIssue(db, saved.id, issue.url);
+            const issue = await createFeedbackIssue(saved, env.GITHUB_TOKEN, env.GITHUB_REPO || DEFAULT_GITHUB_REPO);
+            try {
+              await setFeedbackIssue(db, saved.id, issue.url);
+            } catch (err) {
+              console.error(
+                '[worker] failed to save GitHub issue URL',
+                JSON.stringify({ feedbackId: saved.id, message: errorSummary(err) }),
+              );
+            }
           } catch (err) {
+            // issue 作成に失敗しても、要望は D1 に保存されている。原因はログに残す
             console.error(
-              '[worker] failed to save GitHub issue URL',
+              '[worker] failed to create GitHub issue',
               JSON.stringify({ feedbackId: saved.id, message: errorSummary(err) }),
             );
           }
-        } catch (err) {
-          // issue 作成に失敗しても、要望は D1 に保存されている。原因はログに残す
-          console.error(
-            '[worker] failed to create GitHub issue',
-            JSON.stringify({ feedbackId: saved.id, message: errorSummary(err) }),
-          );
         }
       }
       return saved;
     },
     style: PAGE_STYLE,
     getVisitorId: () => visitor,
+    getClientIp: () => clientIp,
     newVisitorCookie: () => feedbackVisitorCookie(randomHex(16), url),
   });
   const response = htmlResponse(result.html, result.status);
@@ -471,6 +511,17 @@ async function handleSignup(request, env, url, db) {
   if (password.length < 8 || password.length > 200) {
     return signupPage({ error: 'パスワードは8〜200文字で入力してください。', username: email });
   }
+  // 初期管理者（ADMIN_EMAIL）が未作成のときは、そのメールアドレスでの登録だけを許可する
+  const adminEmail = String(env.ADMIN_EMAIL ?? '').trim().toLowerCase();
+  if (adminEmail && db) {
+    const row = await db.prepare('SELECT id FROM users WHERE username = ?').bind(adminEmail).first();
+    if (!row && email !== adminEmail) {
+      return signupPage({
+        error: `最初のアカウントは管理者のメールアドレス（${adminEmail}）で登録してください。`,
+        username: email,
+      });
+    }
+  }
   const result = await createAccount(db, email, password);
   if (result.error) return signupPage({ error: result.error, username: email });
   const token = await createSession(db, result.user.id);
@@ -481,8 +532,9 @@ async function handleLogin(request, env, url, db) {
   const form = await readForm(request);
   const identifier = normalizeIdentifier(form.get('username'));
   const password = String(form.get('password') ?? '');
-  const limitKey = `login:${identifier || 'anon'}`;
-  if (!loginLimiter.hit(limitKey)) {
+  const ip = clientIpOf(request);
+  const limitKey = `login:${identifier || 'anon'}:${ip || 'unknown'}`;
+  if (!(await limitersFor(env).loginLimiter.hit(limitKey))) {
     return loginPage({
       error: '短い間に何度もログインを試せません。少し待ってから、もう一度お試しください。',
       username: identifier,
@@ -578,7 +630,7 @@ export default {
           return finish(new Response('Method Not Allowed', { status: 405, headers: { Allow: 'POST' } }));
         }
         verifyStateChangeFetch(request);
-        if (!(await isAdminUser(env, user, db))) {
+        if (!(await isAdminUser(env, user))) {
           return finish(htmlResponse(renderForbiddenPage({ style: PAGE_STYLE }), 403));
         }
         await readForm(request);
@@ -622,7 +674,7 @@ export default {
             new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } }),
           );
         }
-        if (!(await isAdminUser(env, user, db))) {
+        if (!(await isAdminUser(env, user))) {
           return finish(htmlResponse(renderForbiddenPage({ style: PAGE_STYLE }), 403));
         }
         const entries = await listFeedback(db);
@@ -631,7 +683,7 @@ export default {
 
       if (path.startsWith('/api/')) {
         if (request.method !== 'GET' && request.method !== 'HEAD') verifyStateChangeFetch(request);
-        const admin = request.method === 'GET' && path === '/api/config' ? await isAdminUser(env, user, db) : false;
+        const admin = request.method === 'GET' && path === '/api/config' ? await isAdminUser(env, user) : false;
         const api = createApiHandler({
           db: openD1(db),
           apiKey: env.OPENAI_API_KEY || '',

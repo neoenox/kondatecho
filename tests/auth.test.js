@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { fromHex, hashPassword, randomHex, safeEqualHex, sha256Hex, toHex } from '../lib/auth.js';
 import { createSession, getUserBySession, SESSION_DAYS, SESSION_MS, verifyLogin } from '../lib/accounts.js';
-import worker, { loginLimiter } from '../worker.js';
+import worker from '../worker.js';
 
 test('auth: hex 変換とランダム値', () => {
   const hex = randomHex(16);
@@ -34,6 +34,7 @@ test('auth: safeEqualHex は長さや内容の違いを false にする', () => 
 function makeFakeD1(initialUsers = []) {
   const users = initialUsers.map((u) => ({ ...u }));
   const sessions = new Map();
+  const rateLimit = new Map();
   let nextUserId = users.reduce((max, u) => Math.max(max, u.id), 0) + 1;
   let sessionUpdates = 0;
   return {
@@ -85,6 +86,34 @@ function makeFakeD1(initialUsers = []) {
           }
           if (sql.startsWith('DELETE FROM sessions WHERE token_hash')) {
             sessions.delete(statement.args[0]);
+            return {};
+          }
+          if (sql.startsWith('INSERT INTO rate_limit')) {
+            // VALUES (?, 0, ?) なので bind されるのは key と window_start だけ
+            const [key, windowStart] = statement.args;
+            if (!rateLimit.has(key)) rateLimit.set(key, { count: 0, window_start: Number(windowStart) });
+            return {};
+          }
+          if (sql.startsWith('UPDATE rate_limit SET count = 0')) {
+            const [windowStart, key, now, windowMs] = statement.args;
+            const row = rateLimit.get(key);
+            if (row && now - row.window_start >= windowMs) {
+              row.count = 0;
+              row.window_start = windowStart;
+            }
+            return {};
+          }
+          if (sql.startsWith('UPDATE rate_limit SET count = count + 1')) {
+            const [key, max] = statement.args;
+            const row = rateLimit.get(key);
+            if (row && row.count < max) {
+              row.count += 1;
+              return { meta: { changes: 1 } };
+            }
+            return { meta: { changes: 0 } };
+          }
+          if (sql.startsWith('DELETE FROM rate_limit')) {
+            rateLimit.clear();
             return {};
           }
           if (sql.startsWith('UPDATE sessions SET expires_at')) {
@@ -163,6 +192,34 @@ test('worker: メールアドレスで新規登録でき、正規化して保存
   const cookies = res.headers.getSetCookie();
   assert.ok(cookies.some((c) => c.startsWith('kondatecho_session=')));
   assert.ok(cookies.some((c) => c.startsWith('kondatecho_last_username=hanako%40example.com')));
+});
+
+test('worker: ADMIN_EMAIL を設定したとき、最初の登録は管理者のメールアドレスだけ', async () => {
+  const db = makeFakeD1();
+  // 管理者未作成のときは他のメールアドレスの登録は拒否される
+  const res = await worker.fetch(
+    postForm('/signup', { username: 'hanako@example.com', password: 'correct horse' }),
+    { DB: db, ADMIN_EMAIL: 'admin@example.com' },
+  );
+  assert.equal(res.status, 400);
+  assert.match(await res.text(), /最初のアカウントは管理者のメールアドレス/);
+  assert.equal(db.users.length, 0);
+
+  // 管理者のメールアドレスで登録すると作れる
+  const ok = await worker.fetch(
+    postForm('/signup', { username: 'admin@example.com', password: 'correct horse' }),
+    { DB: db, ADMIN_EMAIL: 'admin@example.com' },
+  );
+  assert.equal(ok.status, 302);
+  assert.equal(db.users.length, 1);
+
+  // 管理者登録後に他のメールアドレスでも登録できる
+  const other = await worker.fetch(
+    postForm('/signup', { username: 'hanako@example.com', password: 'correct horse' }),
+    { DB: db, ADMIN_EMAIL: 'admin@example.com' },
+  );
+  assert.equal(other.status, 302);
+  assert.equal(db.users.length, 2);
 });
 
 test('worker: メール形式でないと新規登録できない', async () => {
@@ -293,7 +350,6 @@ test('accounts: セッションは使うたびに期限を延長し、1日以内
 });
 
 test('worker: ログインの総当たりを 10 回 / 15 分で制限する', async () => {
-  loginLimiter.reset();
   const db = makeFakeD1([await makeUser(1, 'hanako@example.com', 'correct horse')]);
   for (let i = 0; i < 10; i += 1) {
     const res = await worker.fetch(
@@ -310,7 +366,6 @@ test('worker: ログインの総当たりを 10 回 / 15 分で制限する', as
   assert.equal(blocked.status, 400);
   const html = await blocked.text();
   assert.match(html, /短い間に何度もログインを試せません/);
-  loginLimiter.reset();
 });
 
 test('worker: クロスサイトからのログアウト POST は拒否する', async () => {
