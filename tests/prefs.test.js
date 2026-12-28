@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import { createApiHandler } from '../lib/api.js';
 import { createApp } from '../server.js';
 
 const miniPlan = {
@@ -114,6 +115,30 @@ test('API: 前回の入力内容はサーバーを開き直しても残る', asy
   t.after(() => app2.close());
   const reopened = await app2.request('/api/prefs');
   assert.deepEqual(reopened.data.prefs, prefs);
+});
+
+test('API: 献立の保存に失敗したら前回の入力内容を更新しない', async () => {
+  let prefsSaved = false;
+  const db = {
+    createMenu: async () => {
+      throw new Error('DB failed');
+    },
+    saveFormPrefs: async () => {
+      prefsSaved = true;
+    },
+  };
+  const handle = createApiHandler({ db });
+  await assert.rejects(
+    () =>
+      handle({
+        method: 'POST',
+        path: '/api/menus',
+        readJson: async () => ({ plan: miniPlan, prefs: { meals: ['dinner'], days: 3, servings: 2, notes: '' } }),
+        userId: 1,
+      }),
+    /DB failed/,
+  );
+  assert.equal(prefsSaved, false);
 });
 
 test('既存DB（0004 適用前）を開いても form_prefs が使える', async (t) => {

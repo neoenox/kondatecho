@@ -737,6 +737,17 @@ test('API: 保存済みの献立の1日分だけを置き換え、ほかの日�
     body: { day: { date: '2026-13-40', meals: reply } },
   });
   assert.equal(badDate.status, 400);
+  // 料理が空の日で置き換えて、献立と買い物リストを空にできない
+  const emptyMeals = await app.request(`/api/menus/${menu.id}/days`, {
+    method: 'PATCH',
+    body: { day: { date: '2026-12-17', meals: [] } },
+  });
+  assert.equal(emptyMeals.status, 400);
+  const namelessMeals = await app.request(`/api/menus/${menu.id}/days`, {
+    method: 'PATCH',
+    body: { day: { date: '2026-12-17', meals: [{ type: 'dinner' }] } },
+  });
+  assert.equal(namelessMeals.status, 400);
   const missingDay = await app.request(`/api/menus/${menu.id}/days`, {
     method: 'PATCH',
     body: { day: { date: '2026-12-25', meals: reply } },

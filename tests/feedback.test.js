@@ -14,7 +14,7 @@ import {
 } from '../lib/feedback.js';
 import { PAGE_STYLE } from '../worker.js';
 import worker from '../worker.js';
-import { createApp } from '../server.js';
+import { createApp, localFeedbackLimiter } from '../server.js';
 
 // ---------- 入力チェック・連投制限 ----------
 
@@ -55,6 +55,40 @@ test('feedback: d1 を渡した連投制限は別インスタンスでも同じ�
   assert.equal(await limiterA.hit('k'), false);
   // limiterB は limiterA と同じ D1 カウンタを見るので、まだ制限される
   assert.equal(await limiterB.hit('k'), false);
+});
+
+test('feedback: 連投制限はキー数に上限があり、期限切れのキーを掃除する', async () => {
+  let now = 0;
+  const limiter = createFeedbackLimiter({ max: 1, windowMs: 1000, maxKeys: 2, now: () => now });
+  assert.equal(await limiter.hit('a'), true);
+  assert.equal(await limiter.hit('a'), false);
+  assert.equal(await limiter.hit('b'), true);
+  // 上限に達した新しいキーは記録せずに通すが、既存キーの制限は壊さない
+  assert.equal(await limiter.hit('c'), true);
+  assert.equal(await limiter.hit('a'), false);
+  // 時間が過ぎると期限切れを掃除して、新しいキーを記録できる
+  now += 1001;
+  assert.equal(await limiter.hit('c'), true);
+  assert.equal(await limiter.hit('c'), false);
+});
+
+test('feedback: 管理者一覧は https 以外の issue URL をリンクにしない', () => {
+  const html = renderAdminFeedbackPage({
+    style: PAGE_STYLE,
+    entries: [{
+      id: 1,
+      kind: 'bug',
+      body: 'x',
+      name: '',
+      contact: '',
+      page: '',
+      userId: null,
+      createdAt: new Date().toISOString(),
+      issueUrl: 'javascript:alert(1)',
+    }],
+  });
+  assert.doesNotMatch(html, /href="javascript:/i);
+  assert.match(html, /issue 作成済み/);
 });
 
 test('feedback: 画面はやさしい日本語で、送信中の二重送信を止める', () => {
@@ -316,6 +350,31 @@ test('server: ローカル版でも要望を送って一覧で読める', async 
   assert.match(await admin.text(), /ローカル版テスト/);
 });
 
+test('server: ローカル版も同じ相手の連投を10分間に5件までに制限する', async (t) => {
+  localFeedbackLimiter.reset();
+  const app = createApp({ dbPath: ':memory:' });
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    localFeedbackLimiter.reset();
+    server.close();
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (body) =>
+    fetch(base + '/feedback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Sec-Fetch-Site': 'same-origin' },
+      body: new URLSearchParams({ kind: 'other', body }).toString(),
+    });
+  for (let i = 0; i < 5; i += 1) {
+    const res = await post(`ローカル ${i}`);
+    assert.equal(res.status, 200, `post ${i}`);
+  }
+  const blocked = await post('6件目');
+  assert.equal(blocked.status, 429);
+  assert.match(await blocked.text(), /短い間に何度も送信できません/);
+});
+
 // ---------- GitHub issue 作成 ----------
 
 async function mockGitHubFetch(calls) {
@@ -358,6 +417,16 @@ test('github: issue のタイトル・本文・ラベルを作る', () => {
   assert.match(info.body, /送信元: 献立一覧/);
   assert.match(info.body, /送信日時: 2026-12-21T00:00:00Z/);
   assert.deepEqual(info.labels, ['bug']);
+});
+
+test('github: createFeedbackIssue は https 以外の URL を返す応答を拒否する', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ html_url: 'javascript:alert(1)' }), { status: 201 });
+  try {
+    await assert.rejects(() => createFeedbackIssue({ kind: 'request', body: 'x' }, 'tok'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test('github: createFeedbackIssue は GitHub API に issue を作る（モック）', async () => {
@@ -553,6 +622,27 @@ test('db: getFeedback / setFeedbackIssue で issue URL を保存・取得でき�
   assert.equal(getFeedback(db, saved.id).issueUrl, 'https://github.com/neoenox/kondatecho/issues/1');
   const list = listFeedback(db);
   assert.equal(list[0].issueUrl, 'https://github.com/neoenox/kondatecho/issues/1');
+});
+
+test('worker: クロスサイトからの管理者 issue 作成 POST は拒否する', async () => {
+  const { d1, token } = await setupAdminFeedback();
+  const calls = [];
+  const restore = await mockGitHubFetch(calls);
+  try {
+    const res = await worker.fetch(
+      new Request('https://kondatecho.example/admin/feedback/1/issue', {
+        method: 'POST',
+        headers: { cookie: `kondatecho_session=${token}`, 'sec-fetch-site': 'cross-site' },
+      }),
+      { DB: d1, GITHUB_TOKEN: 'tok' },
+    );
+    assert.equal(res.status, 403);
+    assert.equal(calls.length, 0);
+    const row = d1.sqlite.prepare('SELECT issue_url AS issueUrl FROM feedback WHERE id = 1').get();
+    assert.equal(row.issueUrl, null);
+  } finally {
+    restore();
+  }
 });
 
 test('worker: Cookie も IP もない匿名送信者は共通カウンターで制限される', async () => {

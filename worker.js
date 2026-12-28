@@ -574,6 +574,7 @@ export default {
           if (request.method !== 'POST') {
             return withSecurityHeaders(new Response('Method Not Allowed', { status: 405, headers: { Allow: 'POST' } }));
           }
+          verifyStateChangeFetch(request);
           return withSecurityHeaders(await handleLogout(request, env, url, db));
         }
         if (request.method === 'GET') {
@@ -628,6 +629,7 @@ export default {
         if (request.method !== 'POST') {
           return finish(new Response('Method Not Allowed', { status: 405, headers: { Allow: 'POST' } }));
         }
+        verifyStateChangeFetch(request);
         if (!(await isAdminUser(env, user))) {
           return finish(htmlResponse(renderForbiddenPage({ style: PAGE_STYLE }), 403));
         }
@@ -639,6 +641,11 @@ export default {
         }
         if (issueMatch[2] === 'issue' && entry.issueUrl) {
           // すでに issue があるので何もしない
+        } else if (!env.GITHUB_TOKEN) {
+          console.error(
+            '[worker] skipped GitHub issue creation because GITHUB_TOKEN is not set',
+            JSON.stringify({ feedbackId: id }),
+          );
         } else {
           try {
             const issue = await createFeedbackIssue(entry, env.GITHUB_TOKEN, env.GITHUB_REPO || DEFAULT_GITHUB_REPO);
@@ -727,7 +734,7 @@ export default {
         : transient
           ? '一時的にデータベースに接続できませんでした。少し待ってから、もう一度お試しください。'
           : 'サーバーでエラーが発生しました。少し待ってから、もう一度お試しください。';
-      return json({ error: message }, status);
+      return withSecurityHeaders(json({ error: message }, status));
     }
   },
 };

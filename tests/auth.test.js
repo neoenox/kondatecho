@@ -344,6 +344,9 @@ test('accounts: セッションは使うたびに期限を延長し、1日以内
   for (const session of db.sessions.values()) session.expiresAt = new Date(Date.now() - 1000).toISOString();
   assert.equal(await getUserBySession(db, token), null);
   assert.equal(await verifyLogin(db, 'hanako_1', 'correct horse').then((u) => u.id), 1);
+  // 新規登録の上限（200文字）を超えるパスワードは照合しない
+  assert.equal(await verifyLogin(db, 'hanako_1', 'x'.repeat(201)), null);
+  assert.equal(await verifyLogin(db, 'hanako_1', ''), null);
 });
 
 test('worker: ログインの総当たりを 10 回 / 15 分で制限する', async () => {
@@ -363,6 +366,17 @@ test('worker: ログインの総当たりを 10 回 / 15 分で制限する', as
   assert.equal(blocked.status, 400);
   const html = await blocked.text();
   assert.match(html, /短い間に何度もログインを試せません/);
+});
+
+test('worker: クロスサイトからのログアウト POST は拒否する', async () => {
+  const res = await worker.fetch(
+    new Request('https://kondatecho.example/logout', {
+      method: 'POST',
+      headers: { cookie: 'kondatecho_session=token', 'sec-fetch-site': 'cross-site' },
+    }),
+    { DB: makeFakeD1() },
+  );
+  assert.equal(res.status, 403);
 });
 
 test('worker: Origin が "null" の状態変更リクエストは拒否する', async () => {
