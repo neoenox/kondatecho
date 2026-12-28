@@ -39,6 +39,7 @@ const STATIC_FILES = {
   '/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
   '/day-fix-state.js': { file: 'day-fix-state.js', type: 'text/javascript; charset=utf-8' },
   '/cooking-terms.js': { file: 'cooking-terms.js', type: 'text/javascript; charset=utf-8' },
+  '/calendar.js': { file: 'calendar.js', type: 'text/javascript; charset=utf-8' },
   '/style.css': { file: 'style.css', type: 'text/css; charset=utf-8' },
 };
 
