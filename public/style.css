@@ -1656,6 +1656,28 @@ button.cal-cell.has-menu:hover .cal-daynum {
   overflow: hidden;
 }
 
+.day-detail-group + .day-detail-group {
+  margin-top: 16px;
+}
+
+.day-detail-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  margin-bottom: 6px;
+}
+
+.day-detail-menu {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 0.96rem;
+  font-weight: 600;
+  color: var(--green-deep);
+  overflow-wrap: anywhere;
+}
+
 /* ---------- recipe dialog ---------- */
 
 .recipe-dialog {

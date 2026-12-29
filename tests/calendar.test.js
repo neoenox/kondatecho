@@ -3,9 +3,13 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 
 import { createApp } from '../server.js';
+import { createApiHandler } from '../lib/api.js';
+import { createMenu, listCalendarDays, openDb } from '../lib/db.js';
+import { openD1 } from '../lib/db-d1.js';
 import {
   calendarCells,
   formatISODate,
+  groupDaysByDate,
   initialMonth,
   mapDaysByDate,
   parseISODate,
@@ -96,6 +100,156 @@ test('initialMonth: 最初の日付の月、日付がなければ now の月を�
   });
   assert.deepEqual(initialMonth([{ date: null }], now), { year: 2026, month: 12 });
   assert.deepEqual(initialMonth([], now), { year: 2026, month: 12 });
+});
+
+test('groupDaysByDate: 同じ日付の複数献立をすべて残し、不正な日付は無視する', () => {
+  const entries = [
+    { menuId: 1, id: 10, date: '2026-12-16', meals: [{ type: 'dinner', name: 'カレー' }] },
+    { menuId: 2, id: 20, date: '2026-12-16', meals: [{ type: 'lunch', name: 'うどん' }] },
+    { menuId: 1, id: 11, date: null, meals: [] },
+    { menuId: 1, id: 12, date: '2026-13-01', meals: [] },
+    { menuId: 1, id: 13, date: '2026-12-17', meals: [] },
+  ];
+  const map = groupDaysByDate(entries);
+  assert.equal(map.size, 2);
+  assert.equal(map.get('2026-12-16').length, 2);
+  assert.equal(map.get('2026-12-16')[0].meals[0].name, 'カレー');
+  assert.equal(map.get('2026-12-16')[1].meals[0].name, 'うどん');
+  assert.equal(map.get('2026-12-17').length, 1);
+  assert.equal(groupDaysByDate(null).size, 0);
+});
+
+function miniPlan(title, startDate, dates) {
+  return {
+    title,
+    startDate,
+    days: dates.map((date, i) => ({
+      date,
+      dayLabel: `日${i + 1}`,
+      meals: [{ type: 'dinner', name: `${title}の料理${i + 1}`, recipe: { servings: '2人分' } }],
+    })),
+  };
+}
+
+// D1 の prepare().bind().all() だけを持つ、テスト用の薄い D1 もどき
+function makeD1(sqlite) {
+  const makeStatement = (sql) => {
+    const statement = {
+      args: [],
+      bind(...args) {
+        statement.args = args;
+        return statement;
+      },
+      async all() {
+        return { results: sqlite.prepare(sql).all(...statement.args) };
+      },
+      async first() {
+        return sqlite.prepare(sql).get(...statement.args) ?? null;
+      },
+      async run() {
+        const info = sqlite.prepare(sql).run(...statement.args);
+        return { meta: { last_row_id: Number(info.lastInsertRowid), changes: Number(info.changes) } };
+      },
+    };
+    return statement;
+  };
+  return { prepare: makeStatement, batch: async (statements) => Promise.all(statements.map((s) => s.run())) };
+}
+
+test('listCalendarDays: 利用者の全献立表の日付をまとめて返し、他の利用者の献立は含めない', async () => {
+  const sqlite = openDb(':memory:');
+  try {
+    createMenu(sqlite, miniPlan('A', '2026-11-30', ['2026-11-30', '2026-12-01']), 'api', 1);
+    createMenu(sqlite, miniPlan('B', '2026-12-01', ['2026-12-01', '2027-01-05']), 'api', 1);
+    createMenu(sqlite, miniPlan('C', '2026-10-10', ['2026-10-10']), 'api', 2);
+    createMenu(sqlite, miniPlan('D', '2026-09-09', ['2026-09-09']), 'api', null);
+
+    const user1 = listCalendarDays(sqlite, 1);
+    assert.equal(user1.length, 4);
+    // 一覧と同じ並び（新しく保存した献立が先）で返る
+    assert.deepEqual(user1.map((d) => d.date), ['2026-12-01', '2027-01-05', '2026-11-30', '2026-12-01']);
+    assert.deepEqual(user1.map((d) => d.menuTitle), ['B', 'B', 'A', 'A']);
+    assert.equal(user1[0].meals.length, 1);
+    assert.equal(user1[0].meals[0].name, 'Bの料理1');
+    assert.equal(user1[0].meals[0].recipe, undefined);
+    assert.ok(user1.every((d) => d.menuId && d.id && d.date));
+
+    const user2 = listCalendarDays(sqlite, 2);
+    assert.deepEqual(user2.map((d) => d.menuTitle), ['C']);
+    assert.deepEqual(user2.map((d) => d.date), ['2026-10-10']);
+
+    const local = listCalendarDays(sqlite, null);
+    assert.deepEqual(local.map((d) => d.menuTitle), ['D']);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test('D1版 listCalendarDays: 利用者ごとの献立だけを返す', async () => {
+  const sqlite = openDb(':memory:');
+  try {
+    createMenu(sqlite, miniPlan('A', '2026-12-16', ['2026-12-16']), 'api', 1);
+    createMenu(sqlite, miniPlan('B', '2026-12-17', ['2026-12-17']), 'api', 2);
+    const db = openD1(makeD1(sqlite));
+    const user1 = await db.listCalendarDays(1);
+    assert.deepEqual(user1.map((d) => d.date), ['2026-12-16']);
+    assert.equal(user1[0].menuTitle, 'A');
+    assert.equal(user1[0].meals[0].name, 'Aの料理1');
+    const user2 = await db.listCalendarDays(2);
+    assert.deepEqual(user2.map((d) => d.date), ['2026-12-17']);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test('API: GET /api/calendar はログイン中の利用者IDで全献立の日付を返す', async () => {
+  let seenUserId;
+  const handle = createApiHandler({
+    db: {
+      listCalendarDays: async (userId) => {
+        seenUserId = userId;
+        return [{ menuId: 1, menuTitle: 'A', id: 10, date: '2026-12-16', dayLabel: '水', meals: [] }];
+      },
+    },
+  });
+  const res = await handle({ method: 'GET', path: '/api/calendar', readJson: async () => ({}), userId: 7 });
+  assert.equal(res.status, 200);
+  assert.equal(seenUserId, 7);
+  assert.equal(res.body.days.length, 1);
+});
+
+test('API: /api/calendar は複数の献立表の日付をまとめて返し、既存の献立詳細は変えない', async () => {
+  const server = createApp({ dbPath: ':memory:', apiKey: '' });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const { port } = server.address();
+    const base = `http://127.0.0.1:${port}`;
+    const post = (plan) => fetch(`${base}/api/menus`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plan, source: 'api' }),
+    }).then((r) => r.json());
+    const a = await post(miniPlan('A', '2026-11-30', ['2026-11-30', '2026-12-01']));
+    const b = await post(miniPlan('B', '2026-12-01', ['2026-12-01', '2027-01-05']));
+    const undated = await post({ title: 'U', days: [{ date: null, dayLabel: '日付なし', meals: [{ type: 'dinner', name: 'なし', recipe: {} }] }] });
+
+    const res = await fetch(`${base}/api/calendar`);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.days.length, 4);
+    assert.deepEqual(data.days.map((d) => d.date), ['2026-12-01', '2027-01-05', '2026-11-30', '2026-12-01']);
+    assert.deepEqual(new Set(data.days.map((d) => d.menuId)), new Set([a.menu.id, b.menu.id]));
+    assert.ok(!data.days.some((d) => d.menuId === undated.menu.id));
+    assert.equal(data.days.filter((d) => d.menuId === a.menu.id)[0].meals[0].name, 'Aの料理1');
+
+    const detail = await fetch(`${base}/api/menus/${a.menu.id}`).then((r) => r.json());
+    assert.equal(detail.menu.days.length, 2);
+    assert.equal(detail.menu.days[0].meals[0].recipe.servings, '2人分');
+  } finally {
+    server.close();
+    await once(server, 'close');
+  }
 });
 
 test('calendar.js: ローカルサーバーから配信される', async () => {

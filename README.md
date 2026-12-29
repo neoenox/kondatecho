@@ -163,6 +163,7 @@ data/app.db         保存データ（初回起動時に自動作成・.gitignor
 | POST | `/api/parse` | ChatGPTの返答テキストを取り込む（保存はしない） |
 | POST | `/api/generate` | OpenAI APIで直接生成（要 `OPENAI_API_KEY`） |
 | GET | `/api/menus` | 保存した献立の一覧 |
+| GET | `/api/calendar` | ログイン中の利用者の全献立の日付・料理名（カレンダー用） |
 | POST | `/api/menus` | 正規化済みの献立を保存 |
 | GET | `/api/menus/:id` | 献立の詳細（日・料理・レシピ・買い物リスト） |
 | DELETE | `/api/menus/:id` | 献立を削除 |

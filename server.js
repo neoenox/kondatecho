@@ -12,6 +12,7 @@ import {
   deleteMenu,
   getFormPrefs,
   getMenu,
+  listCalendarDays,
   listFeedback,
   listMenus,
   openDb,
@@ -194,6 +195,7 @@ export function createApp({
   // ローカル版は単一ユーザー扱い（userId は null）。Workers 版ではログインしたユーザーを渡す。
   const db = {
     listMenus: (userId) => listMenus(sqlite, userId ?? null),
+    listCalendarDays: (userId) => listCalendarDays(sqlite, userId ?? null),
     getMenu: (id, userId) => getMenu(sqlite, id, userId ?? null),
     createMenu: (plan, source, userId) => createMenu(sqlite, plan, source, userId ?? null),
     updateMenuDay: (menuId, day, userId) => updateMenuDay(sqlite, menuId, day, userId ?? null),

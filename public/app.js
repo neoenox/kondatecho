@@ -2,7 +2,7 @@
 
 import { dayFixKey, getDayFixState } from './day-fix-state.js';
 import { getTermById, segmentText } from './cooking-terms.js';
-import { calendarCells, initialMonth, mapDaysByDate, parseISODate, shiftMonth } from './calendar.js';
+import { calendarCells, groupDaysByDate, parseISODate, shiftMonth } from './calendar.js';
 
 const app = document.getElementById('app');
 const dialog = document.getElementById('recipeDialog');
@@ -893,11 +893,17 @@ async function savePreview(btn, previewArea) {
 let detailTab = 'meals';
 let currentMenu = null;
 let calendarYM = null;
+let calendarDays = null;
+let calendarError = '';
+let calendarLoadSeq = 0;
 
 async function renderDetail(seq, id) {
   detailTab = 'meals';
   currentMenu = null;
   calendarYM = null;
+  calendarDays = null;
+  calendarError = '';
+  calendarLoadSeq++;
   shopQueues.clear();
   showLoading();
   let data;
@@ -920,7 +926,13 @@ async function renderDetail(seq, id) {
 
 function switchTab(key) {
   detailTab = key;
-  renderDetailView();
+  if (key === 'calendar') {
+    calendarDays = null;
+    calendarError = '';
+    loadCalendarData();
+  } else {
+    renderDetailView();
+  }
   const selected = app.querySelector('.tab[aria-selected="true"]');
   if (selected) selected.focus();
 }
@@ -975,7 +987,7 @@ function renderDetailView() {
     id: 'detailBody', role: 'tabpanel', 'aria-labelledby': tabIds[detailTab] || 'tabMeals',
   }, detailTab === 'meals'
     ? renderMealsTab(menu)
-    : detailTab === 'calendar' ? renderCalendarTab(menu) : renderShopTab(menu));
+    : detailTab === 'calendar' ? renderCalendarTab() : renderShopTab(menu));
 
   app.replaceChildren(header, tabs, body);
 }
@@ -1183,9 +1195,44 @@ function emptyMealRow(type) {
 
 const WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土'];
 
+function currentMonthYM() {
+  const today = parseISODate(todayISO());
+  return today ? { year: today.year, month: today.month } : { year: 1970, month: 1 };
+}
+
+function loadCalendarData() {
+  const seq = ++calendarLoadSeq;
+  calendarError = '';
+  calendarDays = null;
+  if (detailTab === 'calendar') renderDetailView();
+  api('/api/calendar')
+    .then((data) => {
+      if (seq !== calendarLoadSeq) return;
+      calendarDays = Array.isArray(data.days) ? data.days.filter((entry) => entry && typeof entry === 'object') : [];
+      if (detailTab === 'calendar') renderDetailView();
+    })
+    .catch((err) => {
+      if (seq !== calendarLoadSeq) return;
+      calendarError = err.message;
+      if (detailTab === 'calendar') renderDetailView();
+    });
+}
+
+function calendarSlotTypesMap(entries) {
+  const daysByMenu = new Map();
+  for (const entry of entries) {
+    if (entry.menuId == null) continue;
+    if (!daysByMenu.has(entry.menuId)) daysByMenu.set(entry.menuId, []);
+    daysByMenu.get(entry.menuId).push(entry);
+  }
+  const map = new Map();
+  for (const [menuId, days] of daysByMenu) map.set(menuId, menuSlotTypes({ days }));
+  return map;
+}
+
 function changeCalendarMonth(delta, focusId) {
   if (!currentMenu) return;
-  if (!calendarYM) calendarYM = initialMonth(currentMenu.days);
+  if (!calendarYM) calendarYM = currentMonthYM();
   calendarYM = shiftMonth(calendarYM.year, calendarYM.month, delta);
   renderDetailView();
   if (focusId) document.getElementById(focusId)?.focus({ preventScroll: true });
@@ -1193,18 +1240,27 @@ function changeCalendarMonth(delta, focusId) {
 
 function goCalendarToday() {
   if (!currentMenu) return;
-  const today = parseISODate(todayISO());
-  if (today) calendarYM = { year: today.year, month: today.month };
+  calendarYM = currentMonthYM();
   renderDetailView();
   document.getElementById('calToday')?.focus({ preventScroll: true });
 }
 
-function renderCalendarTab(menu) {
-  if (!calendarYM) calendarYM = initialMonth(menu.days);
+function renderCalendarTab() {
+  if (calendarError) {
+    return h('section', { class: 'calendar-panel', 'aria-label': '献立カレンダー' },
+      h('div', { class: 'empty-card' },
+        h('p', { class: 'empty-lead' }, `カレンダーを読み込めませんでした: ${calendarError}`),
+        h('button', { class: 'btn btn-primary', type: 'button', onClick: () => loadCalendarData() }, 'もう一度読み込む')));
+  }
+  if (calendarDays === null) {
+    return h('section', { class: 'calendar-panel', 'aria-label': '献立カレンダー' },
+      h('p', { class: 'loading' }, 'カレンダーを読み込み中…'));
+  }
+  if (!calendarYM) calendarYM = currentMonthYM();
   const { year, month } = calendarYM;
-  const dayMap = mapDaysByDate(menu.days);
+  const byDate = groupDaysByDate(calendarDays);
+  const slotTypesByMenu = calendarSlotTypesMap(calendarDays);
   const today = todayISO();
-  const undatedCount = menu.days.filter((day) => !parseISODate(day.date)).length;
 
   const head = h('div', { class: 'calendar-head' },
     h('div', { class: 'cal-nav' },
@@ -1229,22 +1285,24 @@ function renderCalendarTab(menu) {
 
   const cells = calendarCells(year, month).map((cell) => {
     if (!cell.inMonth) return h('div', { class: 'cal-cell is-out', 'aria-hidden': 'true' });
-    const entry = dayMap.get(cell.date);
+    const entries = byDate.get(cell.date);
     const isToday = cell.date === today;
     const dayNum = h('span', { class: 'cal-daynum' }, String(cell.day));
-    if (!entry) {
+    if (!entries || entries.length === 0) {
       return h('div', {
         class: `cal-cell is-empty${isToday ? ' is-today' : ''}`,
         dataset: { date: cell.date },
       }, dayNum);
     }
-    const meals = Array.isArray(entry.day.meals) ? entry.day.meals : [];
+    const meals = entries.flatMap((entry) => (Array.isArray(entry.meals) ? entry.meals : []));
+    const timeLabel = cell.date === todayISO() ? '・今日' : '';
+    const menuNote = entries.length > 1 ? `（${entries.length}つの献立表）` : '';
     return h('button', {
       class: `cal-cell has-menu${isToday ? ' is-today' : ''}`,
       type: 'button',
       dataset: { date: cell.date },
-      'aria-label': `${month}月${cell.day}日の献立を見る（${meals.length}品）${isToday ? '・今日' : ''}`,
-      onClick: () => openCalendarDay(entry.index),
+      'aria-label': `${month}月${cell.day}日の献立を見る（${meals.length}品）${menuNote}${timeLabel}`,
+      onClick: () => openCalendarDay(cell.date),
     },
     dayNum,
     h('ul', { class: 'cal-meals' }, meals.map((meal) => h('li', { class: 'cal-meal' },
@@ -1263,42 +1321,74 @@ function renderCalendarTab(menu) {
         h('span', { class: 'cal-legend-swatch', 'aria-hidden': 'true' }), '献立なし'),
       h('span', { class: 'cal-legend-item' },
         h('span', { class: 'cal-legend-swatch is-today', 'aria-hidden': 'true' }), '今日')),
-    h('p', { class: 'cal-hint' }, '献立のある日を押すと、その日の料理とレシピを確認できます。'),
-    undatedCount > 0
-      ? h('p', { class: 'cal-hint' }, `日付のない日が ${undatedCount} 日分あります（献立表タブで確認できます）。`)
-      : null);
+    h('p', { class: 'cal-hint' }, 'すべての献立表の献立をまとめて表示しています。献立のある日を押すと、その日の料理とレシピを確認できます。'));
 }
 
-function openCalendarDay(index) {
-  const menu = currentMenu;
-  const day = menu && Array.isArray(menu.days) ? menu.days[index] : null;
-  if (!day) return;
+async function openCalendarDay(date) {
+  const entries = calendarDays ? calendarDays.filter((entry) => entry && entry.date === date) : [];
+  if (entries.length === 0) return;
+  const navSeq = routeSeq;
+  const menuIds = [...new Set(entries.map((entry) => entry.menuId))];
+  let menus;
+  try {
+    menus = await Promise.all(menuIds.map(async (menuId) => (await api(`/api/menus/${menuId}`)).menu));
+  } catch (err) {
+    toast(`献立を開けませんでした: ${err.message}`);
+    return;
+  }
+  if (navSeq !== routeSeq) return;
+  const menuMap = new Map(menus.map((menu) => [menu.id, menu]));
+  const items = [];
+  for (const entry of entries) {
+    const menu = menuMap.get(entry.menuId);
+    if (!menu || !Array.isArray(menu.days)) continue;
+    let index = menu.days.findIndex((day) => day.id === entry.id);
+    if (index < 0) index = menu.days.findIndex((day) => day.date === entry.date);
+    if (index >= 0) items.push({ menu, day: menu.days[index], index });
+  }
+  if (items.length === 0) {
+    toast('この日の献立が見つかりませんでした');
+    loadCalendarData();
+    return;
+  }
   if (dialog.open) dialog.close();
   if (dayDetailDialog.open) dayDetailDialog.close();
-  const label = day.date
-    ? `${fmtShort(day.date)}${day.dayLabel ? ` (${day.dayLabel})` : ''}`
-    : (day.dayLabel || `${index + 1}日目`);
-  const rows = dayRows(day, menuSlotTypes(menu), (meal, targetDay) => {
-    dayDetailDialog.close();
-    openRecipe(meal, targetDay);
-  });
-  const inner = h('div', { class: 'dialog-inner' },
-    h('header', { class: 'dialog-head' },
-      h('div', { class: 'dialog-head-main' },
-        h('p', { class: 'dialog-kicker' }, `DAY ${String(index + 1).padStart(2, '0')}`),
-        h('h2', { class: 'dialog-title', id: 'dayDetailTitle' }, `${label} の献立`)),
-      h('div', { class: 'dialog-head-actions' },
-        h('button', {
-          class: 'btn btn-ghost btn-sm day-fix-open',
-          type: 'button',
-          onClick: () => {
-            dayDetailDialog.close();
-            openDayFix(index);
-          },
-        }, 'この日を ChatGPT で修正'),
-        h('button', { class: 'dialog-close', type: 'button', 'aria-label': '閉じる', onClick: () => dayDetailDialog.close() }, '×'))),
-    h('div', { class: 'dialog-body' },
-      h('ul', { class: 'meal-list day-detail-list' }, rows)));
+  const first = items[0];
+  const single = items.length === 1;
+  const label = first.day.date
+    ? `${fmtShort(first.day.date)}${first.day.dayLabel ? ` (${first.day.dayLabel})` : ''}`
+    : (first.day.dayLabel || `${first.index + 1}日目`);
+  const mealList = (item) => h('ul', { class: 'meal-list day-detail-list' },
+    dayRows(item.day, menuSlotTypes(item.menu), (meal, targetDay) => {
+      dayDetailDialog.close();
+      openRecipe(meal, targetDay, item.menu);
+    }));
+  const fixButton = (item) => h('button', {
+    class: 'btn btn-ghost btn-sm day-fix-open',
+    type: 'button',
+    onClick: () => {
+      dayDetailDialog.close();
+      openDayFix(item.index, item.menu);
+    },
+  }, 'この日を ChatGPT で修正');
+
+  const headInner = h('header', { class: 'dialog-head' },
+    h('div', { class: 'dialog-head-main' },
+      h('p', { class: 'dialog-kicker' }, single ? `DAY ${String(first.index + 1).padStart(2, '0')}` : 'この日の献立'),
+      h('h2', { class: 'dialog-title', id: 'dayDetailTitle' }, `${label} の献立`)),
+    h('div', { class: 'dialog-head-actions' },
+      single ? fixButton(first) : null,
+      h('button', { class: 'dialog-close', type: 'button', 'aria-label': '閉じる', onClick: () => dayDetailDialog.close() }, '×')));
+
+  const body = single
+    ? h('div', { class: 'dialog-body' }, mealList(first))
+    : h('div', { class: 'dialog-body' }, items.map((item) => h('section', { class: 'day-detail-group' },
+      h('div', { class: 'day-detail-group-head' },
+        h('h3', { class: 'day-detail-menu' }, item.menu.title),
+        fixButton(item)),
+      mealList(item))));
+
+  const inner = h('div', { class: 'dialog-inner' }, headInner, body);
   dayDetailDialog.replaceChildren(inner);
   dayDetailDialog.showModal();
 }
@@ -1435,7 +1525,7 @@ window.addEventListener('resize', () => closeTermPopover());
 
 dialog.addEventListener('close', () => closeTermPopover());
 
-function openRecipe(meal, day) {
+function openRecipe(meal, day, menu = currentMenu) {
   const recipe = meal.recipe && typeof meal.recipe === 'object' ? meal.recipe : {};
   const ingredients = Array.isArray(recipe.ingredients) ? recipe.ingredients.filter((ing) => ing && ing.name) : [];
   const steps = Array.isArray(recipe.steps) ? recipe.steps.filter(Boolean) : [];
@@ -1507,9 +1597,9 @@ function openRecipe(meal, day) {
           class: 'btn btn-ghost btn-sm day-fix-open',
           type: 'button',
           onClick: () => {
-            const index = currentMenu && Array.isArray(currentMenu.days) ? currentMenu.days.indexOf(day) : -1;
+            const index = menu && Array.isArray(menu.days) ? menu.days.indexOf(day) : -1;
             dialog.close();
-            if (index >= 0) openDayFix(index);
+            if (index >= 0) openDayFix(index, menu);
             else toast('この日の献立が見つかりませんでした');
           },
         }, 'この日を ChatGPT で修正'),
@@ -1674,8 +1764,7 @@ function refreshDayPrompt() {
   dayPromptTimer = setTimeout(loadDayPrompt, 250);
 }
 
-function openDayFix(index) {
-  const menu = currentMenu;
+function openDayFix(index, menu = currentMenu) {
   const day = menu && Array.isArray(menu.days) ? menu.days[index] : null;
   if (!day) return;
   clearTimeout(dayPromptTimer);
@@ -1781,6 +1870,14 @@ function buildDayFixDialog() {
       h('p', { class: 'hint' }, '置き換えると、この日の料理と買い物リストが更新され、ほかの日は変わりません。'))));
 }
 
+function applyMenuAfterDayFix(menu) {
+  if (currentMenu && currentMenu.id === menu.id) currentMenu = menu;
+  calendarDays = null;
+  calendarError = '';
+  if (detailTab === 'calendar') loadCalendarData();
+  else renderDetailView();
+}
+
 async function replaceDay({ btn, statusEl, pasteArea }) {
   const state = dayFix;
   if (!state || state.busy) return;
@@ -1806,18 +1903,16 @@ async function replaceDay({ btn, statusEl, pasteArea }) {
     const res = await api(`/api/menus/${state.menu.id}/days`, { method: 'PATCH', body: { day: parsed.day } });
     if (state !== dayFix) {
       state.busy = false;
-      if (currentMenu && currentMenu.id === state.menu.id) {
-        currentMenu = res.menu;
-        renderDetailView();
+      if ((currentMenu && currentMenu.id === state.menu.id) || detailTab === 'calendar') {
+        applyMenuAfterDayFix(res.menu);
         toast('この日の献立を置き換えました');
       }
       return;
     }
-    currentMenu = res.menu;
+    applyMenuAfterDayFix(res.menu);
     dayFixStates.delete(state.key);
     dayFix = null;
     dayDialog.close();
-    renderDetailView();
     toast('この日の献立を置き換えました');
   } catch (err) {
     if (state !== dayFix) return;

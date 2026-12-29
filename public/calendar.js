@@ -65,6 +65,21 @@ export function mapDaysByDate(days) {
   return map;
 }
 
+/** 日付つきの献立を YYYY-MM-DD → エントリの配列に対応づける。同じ日付の複数献立はすべて残す */
+export function groupDaysByDate(days) {
+  const map = new Map();
+  if (!Array.isArray(days)) return map;
+  for (const entry of days) {
+    if (!entry || typeof entry !== 'object') continue;
+    const parsed = parseISODate(entry.date);
+    if (!parsed) continue;
+    const key = formatISODate(parsed.year, parsed.month, parsed.day);
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(entry);
+  }
+  return map;
+}
+
 /** カレンダーで最初に開く月。献立の最初の日付があればその月、なければ now の月 */
 export function initialMonth(days, now = new Date()) {
   if (Array.isArray(days)) {
