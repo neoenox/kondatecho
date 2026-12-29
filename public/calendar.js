@@ -80,6 +80,14 @@ export function groupDaysByDate(days) {
   return map;
 }
 
+/** YYYY-MM-DD の日付に一致する献立を返す。表示側（groupDaysByDate）と同じく日付を正規化してから比べる */
+export function calendarEntriesForDate(days, date) {
+  const parsed = parseISODate(date);
+  if (!parsed) return [];
+  const key = formatISODate(parsed.year, parsed.month, parsed.day);
+  return groupDaysByDate(days).get(key) ?? [];
+}
+
 /** カレンダーで最初に開く月。献立の最初の日付があればその月、なければ now の月 */
 export function initialMonth(days, now = new Date()) {
   if (Array.isArray(days)) {

@@ -6,8 +6,11 @@ import { createApp } from '../server.js';
 import { createApiHandler } from '../lib/api.js';
 import { createMenu, listCalendarDays, openDb } from '../lib/db.js';
 import { openD1 } from '../lib/db-d1.js';
+import { sha256Hex } from '../lib/auth.js';
+import worker from '../worker.js';
 import {
   calendarCells,
+  calendarEntriesForDate,
   formatISODate,
   groupDaysByDate,
   initialMonth,
@@ -117,6 +120,21 @@ test('groupDaysByDate: 同じ日付の複数献立をすべて残し、不正な
   assert.equal(map.get('2026-12-16')[1].meals[0].name, 'うどん');
   assert.equal(map.get('2026-12-17').length, 1);
   assert.equal(groupDaysByDate(null).size, 0);
+});
+
+test('calendarEntriesForDate: 表示と同じく日付を正規化して、同日の複数献立をすべて返す', () => {
+  const entries = [
+    { menuId: 1, id: 10, date: '2026-12-16', meals: [{ type: 'dinner', name: 'カレー' }] },
+    { menuId: 2, id: 20, date: ' 2026-12-16 ', meals: [{ type: 'lunch', name: 'うどん' }] },
+    { menuId: 1, id: 11, date: '2026-12-17', meals: [] },
+    { menuId: 1, id: 12, date: null, meals: [] },
+  ];
+  const found = calendarEntriesForDate(entries, '2026-12-16');
+  assert.deepEqual(found.map((entry) => entry.id), [10, 20]);
+  assert.deepEqual(calendarEntriesForDate(entries, '2026-12-17').map((entry) => entry.id), [11]);
+  assert.deepEqual(calendarEntriesForDate(entries, '2026-12-18'), []);
+  assert.deepEqual(calendarEntriesForDate(entries, 'bad'), []);
+  assert.deepEqual(calendarEntriesForDate(null, '2026-12-16'), []);
 });
 
 function miniPlan(title, startDate, dates) {
@@ -249,6 +267,66 @@ test('API: /api/calendar は複数の献立表の日付をまとめて返し、�
   } finally {
     server.close();
     await once(server, 'close');
+  }
+});
+
+test('worker: /api/calendar はログインが必要で、ログイン中ユーザーの全献立だけを返す', async () => {
+  const sqlite = openDb(':memory:');
+  try {
+    sqlite.exec(`
+      CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        salt TEXT NOT NULL,
+        iterations INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS rate_limit (
+        key TEXT PRIMARY KEY,
+        count INTEGER NOT NULL DEFAULT 0,
+        window_start INTEGER NOT NULL
+      );
+    `);
+    createMenu(sqlite, miniPlan('A', '2026-12-29', ['2026-12-29']), 'api', 1);
+    createMenu(sqlite, miniPlan('B', '2026-12-29', ['2026-12-29']), 'api', 1);
+    createMenu(sqlite, miniPlan('C', '2026-12-29', ['2026-12-29', '2027-01-02']), 'api', 2);
+    const now = new Date();
+    const insertUser = sqlite.prepare(
+      'INSERT INTO users (id, username, password_hash, salt, iterations, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    insertUser.run(1, 'a@example.com', 'hash', 'salt', 1, now.toISOString());
+    insertUser.run(2, 'b@example.com', 'hash', 'salt', 1, now.toISOString());
+    const token = 'calendar-session-token';
+    sqlite
+      .prepare('INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)')
+      .run(await sha256Hex(token), 1, now.toISOString(), new Date(now.getTime() + 86400_000).toISOString());
+    const env = { DB: makeD1(sqlite) };
+
+    const unauth = await worker.fetch(new Request('https://kondatecho.example/api/calendar'), env);
+    assert.equal(unauth.status, 401);
+
+    const res = await worker.fetch(
+      new Request('https://kondatecho.example/api/calendar', { headers: { cookie: `kondatecho_session=${token}` } }),
+      env,
+    );
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('cache-control') || '', /no-store/);
+    const data = await res.json();
+    assert.equal(data.days.length, 2);
+    // 同じ日の2つの献立表が両方返り、他の利用者の献立は含まない
+    assert.deepEqual(data.days.map((day) => day.menuTitle), ['B', 'A']);
+    assert.ok(data.days.every((day) => day.date === '2026-12-29'));
+    assert.equal(data.days[0].meals[0].name, 'Bの料理1');
+    assert.ok(!data.days.some((day) => day.menuTitle === 'C'));
+  } finally {
+    sqlite.close();
   }
 });
 

@@ -2,7 +2,7 @@
 
 import { dayFixKey, getDayFixState } from './day-fix-state.js';
 import { getTermById, segmentText } from './cooking-terms.js';
-import { calendarCells, groupDaysByDate, parseISODate, shiftMonth } from './calendar.js';
+import { calendarCells, calendarEntriesForDate, groupDaysByDate, parseISODate, shiftMonth } from './calendar.js';
 
 const app = document.getElementById('app');
 const dialog = document.getElementById('recipeDialog');
@@ -1218,18 +1218,6 @@ function loadCalendarData() {
     });
 }
 
-function calendarSlotTypesMap(entries) {
-  const daysByMenu = new Map();
-  for (const entry of entries) {
-    if (entry.menuId == null) continue;
-    if (!daysByMenu.has(entry.menuId)) daysByMenu.set(entry.menuId, []);
-    daysByMenu.get(entry.menuId).push(entry);
-  }
-  const map = new Map();
-  for (const [menuId, days] of daysByMenu) map.set(menuId, menuSlotTypes({ days }));
-  return map;
-}
-
 function changeCalendarMonth(delta, focusId) {
   if (!currentMenu) return;
   if (!calendarYM) calendarYM = currentMonthYM();
@@ -1259,7 +1247,6 @@ function renderCalendarTab() {
   if (!calendarYM) calendarYM = currentMonthYM();
   const { year, month } = calendarYM;
   const byDate = groupDaysByDate(calendarDays);
-  const slotTypesByMenu = calendarSlotTypesMap(calendarDays);
   const today = todayISO();
 
   const head = h('div', { class: 'calendar-head' },
@@ -1321,22 +1308,23 @@ function renderCalendarTab() {
         h('span', { class: 'cal-legend-swatch', 'aria-hidden': 'true' }), '献立なし'),
       h('span', { class: 'cal-legend-item' },
         h('span', { class: 'cal-legend-swatch is-today', 'aria-hidden': 'true' }), '今日')),
-    h('p', { class: 'cal-hint' }, 'すべての献立表の献立をまとめて表示しています。献立のある日を押すと、その日の料理とレシピを確認できます。'));
+    h('p', { class: 'cal-hint' }, 'すべての献立表の献立をまとめて表示しています。献立のある日を押すと、その日の料理とレシピを確認できます。日付のない日はカレンダーに表示されません（各献立表の「献立表」タブで確認できます）。'));
 }
 
 async function openCalendarDay(date) {
-  const entries = calendarDays ? calendarDays.filter((entry) => entry && entry.date === date) : [];
+  const entries = calendarEntriesForDate(calendarDays, date);
   if (entries.length === 0) return;
   const navSeq = routeSeq;
   const menuIds = [...new Set(entries.map((entry) => entry.menuId))];
-  let menus;
-  try {
-    menus = await Promise.all(menuIds.map(async (menuId) => (await api(`/api/menus/${menuId}`)).menu));
-  } catch (err) {
-    toast(`献立を開けませんでした: ${err.message}`);
-    return;
-  }
+  // 同じ日に複数の献立があるとき、1つが削除されていても残りは開けるようにする
+  const results = await Promise.allSettled(menuIds.map(async (menuId) => (await api(`/api/menus/${menuId}`)).menu));
   if (navSeq !== routeSeq) return;
+  const menus = [];
+  let failed = 0;
+  for (const result of results) {
+    if (result.status === 'fulfilled' && result.value && typeof result.value === 'object') menus.push(result.value);
+    else failed++;
+  }
   const menuMap = new Map(menus.map((menu) => [menu.id, menu]));
   const items = [];
   for (const entry of entries) {
@@ -1351,6 +1339,7 @@ async function openCalendarDay(date) {
     loadCalendarData();
     return;
   }
+  if (failed > 0) toast('一部の献立を読み込めませんでした');
   if (dialog.open) dialog.close();
   if (dayDetailDialog.open) dayDetailDialog.close();
   const first = items[0];
