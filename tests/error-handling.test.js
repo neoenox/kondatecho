@@ -184,6 +184,37 @@ test('d1-retry: 一時エラーだけ再試行し、制約違反などは再試�
   assert.equal(isTransientDbError(new Error('SQLITE_BUSY: database is locked')), true);
   assert.equal(isTransientDbError(new Error('D1_ERROR: UNIQUE constraint failed: users.username')), false);
   assert.equal(isTransientDbError(new Error('no such table: rate_limit')), false);
+  // 断続的に返りうるインフラ系の文言（一時扱いして再試行・503にする）
+  assert.equal(isTransientDbError(new Error('attempt to write a readonly database')), true);
+  assert.equal(isTransientDbError(new Error('D1 DB is unavailable')), true);
+  assert.equal(isTransientDbError(new Error('connection terminated unexpectedly')), true);
+  assert.equal(isTransientDbError(new Error('please try again later')), true);
+  // 恒久的なエラーは引き続き再試行しない
+  assert.equal(isTransientDbError(new Error('no such column: menus.position')), false);
+  assert.equal(isTransientDbError(new Error('not authorized')), false);
+});
+
+test('d1-retry: 読み取りと書き込みで再試行回数を分けられる', async () => {
+  let readCalls = 0;
+  let writeCalls = 0;
+  const flaky = {
+    bind() {
+      return flaky;
+    },
+    async all() {
+      readCalls += 1;
+      throw new Error('D1_ERROR: Network connection lost.');
+    },
+    async run() {
+      writeCalls += 1;
+      throw new Error('D1_ERROR: Network connection lost.');
+    },
+  };
+  const d1 = withD1Retry({ prepare: () => flaky }, { retries: 2, writeRetries: 1, delayMs: 0 });
+  await assert.rejects(() => d1.prepare('SELECT 1').bind().all());
+  await assert.rejects(() => d1.prepare('INSERT').bind().run());
+  assert.equal(readCalls, 3, '読み取りは初回+2回再試行');
+  assert.equal(writeCalls, 2, '書き込みは初回+1回再試行');
 });
 
 test('worker: D1 の一時エラーは1回再試行し、回復すれば成功する', async () => {

@@ -563,7 +563,8 @@ async function handleLogout(request, env, url, db) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const db = withD1Retry(env.DB);
+    // 読み取りは多めに再試行し、書き込みは応答消失時の二重実行を避けるため従来どおり1回に留める
+    const db = withD1Retry(env.DB, { retries: 2, writeRetries: 1, delayMs: 150 });
 
     try {
       verifyOrigin(request, url);
